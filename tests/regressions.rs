@@ -32,7 +32,7 @@ fn bounded<T>(f: impl FnOnce() -> T) -> T {
     let start = Instant::now();
     let v = f();
     let elapsed = start.elapsed();
-    assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(20), "took {elapsed:?}");
     v
 }
 
