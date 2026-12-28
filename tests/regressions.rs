@@ -131,3 +131,32 @@ fn state_table_without_classes_is_rejected() {
         _ => panic!("expected a state table"),
     }
 }
+
+#[test]
+fn kerx_format6_class_sum_does_not_overflow() {
+    let mut d = Vec::new();
+    d.extend([0, 2, 0, 0]); // version, padding
+    d.extend(be32(1)); // number of subtables
+    d.extend(be32(12 + 42 + 0x10001 * 2)); // subtable length
+    d.extend([0, 0, 0, 6]); // coverage, unused, format
+    d.extend(be32(0)); // tuple count
+    // Offsets below are from the subtable start, which is 12 bytes earlier.
+    d.extend(be32(0)); // flags: short values
+    d.extend(be16(1)); // rows
+    d.extend(be16(1)); // columns
+    d.extend(be32(12 + 24)); // row index table
+    d.extend(be32(12 + 32)); // column index table
+    d.extend(be32(12 + 42)); // kerning array
+    d.extend(be32(12 + 40)); // kerning vector
+    d.extend([0, 8, 0, 0, 0, 1, 0xFF, 0xFF]); // lookup format 8: glyph 0 -> 0xFFFF
+    d.extend([0, 8, 0, 0, 0, 1, 0x00, 0x01]); // lookup format 8: glyph 0 -> 1
+    d.extend((-50i16).to_be_bytes()); // kerning vector, value at offset 0
+    // Entry 0xFFFF + 1 is the one that holds the offset 0. Entry 0, which is where the wrapped
+    // sum pointed to, holds an invalid offset.
+    d.extend([0xFF; 0x10000 * 2]);
+    d.extend(be16(0));
+
+    let table = ttf_parser::kerx::Table::parse(nz(1), &d).unwrap();
+    let subtable = table.subtables.into_iter().next().unwrap();
+    assert_eq!(subtable.glyphs_kerning(GlyphId(0), GlyphId(0)), Some(-50));
+}
