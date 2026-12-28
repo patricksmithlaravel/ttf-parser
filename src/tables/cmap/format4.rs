@@ -102,6 +102,11 @@ impl<'a> Subtable4<'a> {
     }
 
     /// Iterate over each codepoint defined in this table.
+    ///
+    /// Unlike [`codepoints`](Self::codepoints), allows an early exit.
+    ///
+    /// Yields at most 65536 values: there are no more 16-bit code points, and only a malformed
+    /// table with overlapping segments can define one more than once.
     pub fn codepoints_iter(self) -> impl Iterator<Item = u32> + 'a {
         self.start_codes
             .into_iter()
@@ -109,6 +114,7 @@ impl<'a> Subtable4<'a> {
             .take_while(|&(start, end)| !(start == end && start == 0xFFFF))
             .flat_map(|(start, end)| start..=end)
             .map(u32::from)
+            .take(0x10000)
     }
 
     /// Calls `f` for each codepoint defined in this table.

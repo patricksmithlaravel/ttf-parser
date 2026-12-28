@@ -261,3 +261,66 @@ fn cmap_format4_maps_glyph_ids_above_i16() {
     assert_eq!(glyph_index(5, 0xFFFE), Some(GlyphId(3))); // delta is -2
     assert_eq!(glyph_index(0, 7), None); // a missing glyph
 }
+
+#[test]
+fn cmap_codepoints_are_bounded() {
+    use ttf_parser::cmap::{Subtable4, Subtable12, Subtable13};
+
+    let groups = |format: u16, groups: &[(u32, u32)]| {
+        let mut d = Vec::new();
+        d.extend(be16(format));
+        d.extend(be16(0)); // reserved
+        d.extend(be32(0)); // length
+        d.extend(be32(0)); // language
+        d.extend(be32(groups.len() as u32));
+        for &(start, end) in groups {
+            d.extend(be32(start));
+            d.extend(be32(end));
+            d.extend(be32(1));
+        }
+        d
+    };
+
+    // Unclamped, this is more than 4 billion calls, and overlapping groups multiply it.
+    let everything = vec![(0, u32::MAX); 50];
+    bounded(|| {
+        let mut n = 0u32;
+        Subtable12::parse(&groups(12, &everything))
+            .unwrap()
+            .codepoints(|_| n += 1);
+        assert_eq!(n, 0x110000);
+
+        let mut n = 0u32;
+        Subtable13::parse(&groups(13, &everything))
+            .unwrap()
+            .codepoints(|_| n += 1);
+        assert_eq!(n, 0x110000);
+    });
+
+    // Reversed groups are empty and values that aren't code points are skipped.
+    let mixed = [(5, 3), (0x10FFFE, 0x110005), (0x110000, u32::MAX), (65, 66)];
+    let expected = [0x10FFFE, 0x10FFFF, 65, 66];
+    let data = groups(12, &mixed);
+    let subtable = Subtable12::parse(&data).unwrap();
+    assert_eq!(subtable.codepoints_iter().collect::<Vec<_>>(), expected);
+    let mut found = Vec::new();
+    Subtable13::parse(&groups(13, &mixed))
+        .unwrap()
+        .codepoints(|c| found.push(c));
+    assert_eq!(found, expected);
+
+    // 2000 segments, each of which covers the whole range.
+    const SEGMENTS: u16 = 2000;
+    let mut d = Vec::new();
+    for v in [4, 0, 0, SEGMENTS * 2, 0, 0, 0] {
+        d.extend(be16(v));
+    }
+    d.extend([0xFF; SEGMENTS as usize * 2]); // end codes
+    d.extend(be16(0)); // reserved
+    d.extend([0; SEGMENTS as usize * 2 * 3]); // start codes, deltas, offsets
+    bounded(|| {
+        let mut n = 0u32;
+        Subtable4::parse(&d).unwrap().codepoints(|_| n += 1);
+        assert_eq!(n, 0x10000);
+    });
+}
