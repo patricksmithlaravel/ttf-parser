@@ -160,3 +160,21 @@ fn kerx_format6_class_sum_does_not_overflow() {
     let subtable = table.subtables.into_iter().next().unwrap();
     assert_eq!(subtable.glyphs_kerning(GlyphId(0), GlyphId(0)), Some(-50));
 }
+
+#[test]
+fn face_height_saturates() {
+    let height = |ascender, descender| {
+        let font = sfnt(&[
+            (b"head", head(1000)),
+            (b"hhea", hhea(ascender, descender)),
+            (b"vhea", hhea(ascender, descender)),
+            (b"maxp", maxp(1)),
+        ]);
+        let face = Face::parse(&font, 0).unwrap();
+        (face.height(), face.vertical_height())
+    };
+
+    assert_eq!(height(800, -200), (1000, Some(1000)));
+    assert_eq!(height(i16::MAX, -1), (i16::MAX, Some(i16::MAX)));
+    assert_eq!(height(i16::MIN, 1), (i16::MIN, Some(i16::MIN)));
+}

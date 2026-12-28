@@ -1605,10 +1605,13 @@ impl<'a> Face<'a> {
 
     /// Returns face's height.
     ///
+    /// This is the difference between the ascender and the descender. It is clamped to the
+    /// `i16` range, which only a malformed font can exceed.
+    ///
     /// This method is affected by variation axes.
     #[inline]
     pub fn height(&self) -> i16 {
-        self.ascender() - self.descender()
+        self.ascender().saturating_sub(self.descender())
     }
 
     /// Returns a horizontal face line gap.
@@ -1711,10 +1714,15 @@ impl<'a> Face<'a> {
 
     /// Returns a vertical face height.
     ///
+    /// Clamped to the `i16` range, just like [`Face::height`].
+    ///
     /// This method is affected by variation axes.
     #[inline]
     pub fn vertical_height(&self) -> Option<i16> {
-        Some(self.vertical_ascender()? - self.vertical_descender()?)
+        Some(
+            self.vertical_ascender()?
+                .saturating_sub(self.vertical_descender()?),
+        )
     }
 
     /// Returns a vertical face line gap.
