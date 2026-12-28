@@ -412,7 +412,13 @@ impl<'a, T: FromData> Iterator for LazyArrayIter16<'a, T> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        self.index += 1; // TODO: check
+        // Do not advance past the end. An index that keeps growing overflows on a full-size
+        // array, which makes the iterator start over after it has returned `None`. ~keep
+        if self.index >= self.data.len() {
+            return None;
+        }
+
+        self.index += 1;
         self.data.get(self.index - 1)
     }
 
@@ -552,7 +558,13 @@ impl<'a, T: FromData> Iterator for LazyArrayIter32<'a, T> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        self.index += 1; // TODO: check
+        // Do not advance past the end. An index that keeps growing overflows on a full-size
+        // array, which makes the iterator start over after it has returned `None`. ~keep
+        if self.index >= self.data.len() {
+            return None;
+        }
+
+        self.index += 1;
         self.data.get(self.index - 1)
     }
 
