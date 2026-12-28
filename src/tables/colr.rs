@@ -883,21 +883,21 @@ impl<'a> Table<'a> {
         #[cfg(feature = "variable-fonts")] coords: &[NormalizedCoordinate],
         foreground_color: RgbaColor,
     ) -> Option<()> {
-        let mut recursion_stack = RecursionStack {
-            stack: [0; 64],
-            len: 0,
-            visits_left: MAX_PAINT_VISITS,
-        };
-
-        self.paint_impl(
+        let mut stack = RecursionStack::new();
+        #[cfg(not(feature = "variable-fonts"))]
+        let coords = ();
+        let result = self.paint_impl(
             glyph_id,
             palette,
             painter,
-            &mut recursion_stack,
-            #[cfg(feature = "variable-fonts")]
+            &mut stack,
             coords,
             foreground_color,
-        )
+        );
+
+        // Malformed parts of a paint graph are skipped, but when a limit was hit, the image was
+        // cut off at an arbitrary point. ~keep
+        if stack.exceeded { None } else { result }
     }
 
     fn paint_impl(
@@ -905,22 +905,14 @@ impl<'a> Table<'a> {
         glyph_id: GlyphId,
         palette: u16,
         painter: &mut dyn Painter<'a>,
-        recursion_stack: &mut RecursionStack,
-        #[cfg(feature = "variable-fonts")] coords: &[NormalizedCoordinate],
+        stack: &mut RecursionStack,
+        coords: Coords,
         foreground_color: RgbaColor,
     ) -> Option<()> {
         if let Some(base) = self.get_v1(glyph_id) {
-            self.paint_v1(
-                base,
-                palette,
-                painter,
-                recursion_stack,
-                #[cfg(feature = "variable-fonts")]
-                coords,
-                foreground_color,
-            )
+            self.paint_v1(base, palette, painter, stack, coords, foreground_color)
         } else if let Some(base) = self.get_v0(glyph_id) {
-            self.paint_v0(base, palette, painter, foreground_color)
+            self.paint_v0(base, palette, painter, stack, foreground_color)
         } else {
             None
         }
@@ -931,6 +923,7 @@ impl<'a> Table<'a> {
         base: BaseGlyphRecord,
         palette: u16,
         painter: &mut dyn Painter,
+        stack: &mut RecursionStack,
         foreground_color: RgbaColor,
     ) -> Option<()> {
         let start = base.first_layer_index;
@@ -938,15 +931,21 @@ impl<'a> Table<'a> {
         let layers = self.layers.slice(start..end)?;
 
         for layer in layers {
+            // A v1 paint graph can refer to v0 glyphs, each of which can have 65535 layers.
+            stack.visit()?;
+
+            // Must be resolved before calling the painter. Otherwise, an invalid palette index
+            // would leave us with a clip path that nobody pops. ~keep
+            let color = if layer.palette_index == 0xFFFF {
+                // A special case.
+                foreground_color
+            } else {
+                self.palettes.get(palette, layer.palette_index)?
+            };
+
             painter.outline_glyph(layer.glyph_id);
             painter.push_clip();
-            if layer.palette_index == 0xFFFF {
-                // A special case.
-                painter.paint(Paint::Solid(foreground_color));
-            } else {
-                let color = self.palettes.get(palette, layer.palette_index)?;
-                painter.paint(Paint::Solid(color));
-            }
+            painter.paint(Paint::Solid(color));
             painter.pop_clip();
         }
 
@@ -958,10 +957,13 @@ impl<'a> Table<'a> {
         base: BaseGlyphPaintRecord,
         palette: u16,
         painter: &mut dyn Painter<'a>,
-        recursion_stack: &mut RecursionStack,
-        #[cfg(feature = "variable-fonts")] coords: &[NormalizedCoordinate],
+        stack: &mut RecursionStack,
+        coords: Coords,
         foreground_color: RgbaColor,
     ) -> Option<()> {
+        // `clip_box` is a linear search. And its result can be variable.
+        stack.spend(self.clip_list.records.len())?;
+        self.spend_deltas(4, coords, stack)?;
         let clip_box = self.clip_box(
             base.glyph_id,
             #[cfg(feature = "variable-fonts")]
@@ -972,11 +974,13 @@ impl<'a> Table<'a> {
         }
 
         self.parse_paint(
-            self.base_glyph_paints_offset.to_usize() + base.paint_table_offset.to_usize(),
+            add_offset(
+                self.base_glyph_paints_offset.to_usize(),
+                base.paint_table_offset,
+            ),
             palette,
             painter,
-            recursion_stack,
-            #[cfg(feature = "variable-fonts")]
+            stack,
             coords,
             foreground_color,
         );
@@ -988,100 +992,140 @@ impl<'a> Table<'a> {
         Some(())
     }
 
+    // This is the recursive part. Its stack frame, and the ones of `paint_impl` and `paint_v1`,
+    // are multiplied by the depth of a paint graph. So everything that parses paints is in
+    // separate functions that return before the recursion. ~keep
     fn parse_paint(
         &self,
         offset: usize,
         palette: u16,
         painter: &mut dyn Painter<'a>,
-        recursion_stack: &mut RecursionStack,
-        #[cfg(feature = "variable-fonts")] coords: &[NormalizedCoordinate],
+        stack: &mut RecursionStack,
+        coords: Coords,
         foreground_color: RgbaColor,
     ) -> Option<()> {
         // Charged before any other bail-out. Seeking, reading the format and the cycle check all
         // cost real work, so a graph whose nodes mostly point back at an ancestor would otherwise
         // be traversed for free and the budget would bound 256x more work than it claims. ~keep
-        recursion_stack.consume_visit().ok()?;
+        stack.visit()?;
 
-        let mut s = Stream::new_at(self.data, offset)?;
-        let format = s.read::<u8>()?;
-
-        // Cycle detected
-        if recursion_stack.contains(offset) {
+        // Too deep or a cycle.
+        if stack.is_full() || stack.contains(offset) {
             return None;
         }
 
-        recursion_stack.push(offset).ok()?;
-        let result = self.parse_paint_impl(
-            offset,
-            palette,
-            painter,
-            recursion_stack,
-            &mut s,
-            format,
-            #[cfg(feature = "variable-fonts")]
-            coords,
-            foreground_color,
-        );
-        recursion_stack.pop();
+        let node = self.read_node(offset, palette, painter, stack, coords, foreground_color)?;
+        if let Node::Leaf = node {
+            return Some(());
+        }
 
-        result
+        stack.push(offset).ok()?;
+        let paint = |offset, painter: &mut dyn Painter<'a>, stack: &mut RecursionStack| {
+            self.parse_paint(offset, palette, painter, stack, coords, foreground_color);
+        };
+
+        match node {
+            Node::Leaf => {}
+            Node::Layers { first, count } => {
+                for i in 0..u32::from(count) {
+                    let paint_offset = first
+                        .checked_add(i)
+                        .and_then(|index| self.layer_paint_offsets.get(index));
+                    match paint_offset {
+                        Some(paint_offset) => paint(
+                            add_offset(self.layer_paint_offsets_offset.to_usize(), paint_offset),
+                            painter,
+                            stack,
+                        ),
+                        None => break,
+                    }
+                }
+            }
+            Node::Glyph {
+                glyph_id,
+                paint_offset,
+            } => {
+                painter.outline_glyph(glyph_id);
+                painter.push_clip();
+                paint(paint_offset, painter, stack);
+                painter.pop_clip();
+            }
+            Node::ColrGlyph(glyph_id) => {
+                self.paint_impl(glyph_id, palette, painter, stack, coords, foreground_color);
+            }
+            Node::Transform {
+                transform,
+                center,
+                paint_offset,
+            } => {
+                if let Some((x, y)) = center {
+                    painter.push_transform(Transform::new_translate(x, y));
+                }
+                painter.push_transform(transform);
+                if let Some((x, y)) = center {
+                    painter.push_transform(Transform::new_translate(-x, -y));
+                }
+
+                paint(paint_offset, painter, stack);
+
+                painter.pop_transform();
+                if center.is_some() {
+                    painter.pop_transform();
+                    painter.pop_transform();
+                }
+            }
+            Node::Composite {
+                mode,
+                source_offset,
+                backdrop_offset,
+            } => {
+                painter.push_layer(CompositeMode::SourceOver);
+                paint(backdrop_offset, painter, stack);
+                painter.push_layer(mode);
+                paint(source_offset, painter, stack);
+                painter.pop_layer();
+                painter.pop_layer();
+            }
+        }
+        stack.pop();
+
+        Some(())
     }
 
-    fn parse_paint_impl(
+    /// Parses a paint table. A paint without children is sent to the painter as well.
+    #[inline(never)]
+    fn read_node(
         &self,
         offset: usize,
         palette: u16,
         painter: &mut dyn Painter<'a>,
-        recursion_stack: &mut RecursionStack,
-        s: &mut Stream,
-        format: u8,
-        #[cfg(feature = "variable-fonts")] coords: &[NormalizedCoordinate],
+        stack: &mut RecursionStack,
+        coords: Coords,
         foreground_color: RgbaColor,
-    ) -> Option<()> {
+    ) -> Option<Node> {
+        let mut s = Stream::new_at(self.data, offset)?;
+        let format = s.read::<u8>()?;
+
+        // Starting from 2 and except the last one, every even format is followed by its variable
+        // version. It has the same fields and the base index of their deltas after them.
+        let is_variable = matches!(format, 3 | 5 | 7 | 9 | 13..=31) && format % 2 == 1;
+        if is_variable && !cfg!(feature = "variable-fonts") {
+            return Some(Node::Leaf);
+        }
+
         match format {
             1 => {
                 // PaintColrLayers
-                let layers_count = s.read::<u8>()?;
-                let first_layer_index = s.read::<u32>()?;
-
-                for i in 0..layers_count {
-                    let index = first_layer_index.checked_add(u32::from(i))?;
-                    let paint_offset = self.layer_paint_offsets.get(index)?;
-                    self.parse_paint(
-                        self.layer_paint_offsets_offset.to_usize() + paint_offset.to_usize(),
-                        palette,
-                        painter,
-                        recursion_stack,
-                        #[cfg(feature = "variable-fonts")]
-                        coords,
-                        foreground_color,
-                    );
-                }
+                Some(Node::Layers {
+                    count: s.read::<u8>()?,
+                    first: s.read::<u32>()?,
+                })
             }
-            2 => {
-                // PaintSolid
+            2 | 3 => {
+                // PaintSolid, PaintVarSolid
+                let deltas = self.read_deltas::<1>(is_variable, &s, 4, coords, stack)?;
                 let palette_index = s.read::<u16>()?;
                 let alpha = s.read::<F2DOT14>()?;
-
-                let mut color = if palette_index == u16::MAX {
-                    foreground_color
-                } else {
-                    self.palettes.get(palette, palette_index)?
-                };
-
-                color.apply_alpha(alpha.to_f32());
-                painter.paint(Paint::Solid(color));
-            }
-            #[cfg(feature = "variable-fonts")]
-            3 => {
-                // PaintVarSolid
-                let palette_index = s.read::<u16>()?;
-                let alpha = s.read::<F2DOT14>()?;
-                let var_index_base = s.read::<u32>()?;
-
-                let deltas = self
-                    .variation_data()
-                    .read_deltas::<1>(var_index_base, coords);
 
                 let mut color = if palette_index == u16::MAX {
                     foreground_color
@@ -1091,218 +1135,90 @@ impl<'a> Table<'a> {
 
                 color.apply_alpha(alpha.apply_float_delta(deltas[0]));
                 painter.paint(Paint::Solid(color));
+                Some(Node::Leaf)
             }
-            4 => {
-                // PaintLinearGradient
-                let color_line_offset = s.read::<Offset24>()?;
-                let color_line =
-                    self.parse_color_line(offset + color_line_offset.to_usize(), foreground_color)?;
-
-                painter.paint(Paint::LinearGradient(LinearGradient {
-                    x0: s.read::<i16>()? as f32,
-                    y0: s.read::<i16>()? as f32,
-                    x1: s.read::<i16>()? as f32,
-                    y1: s.read::<i16>()? as f32,
-                    x2: s.read::<i16>()? as f32,
-                    y2: s.read::<i16>()? as f32,
-                    extend: color_line.extend,
-                    #[cfg(feature = "variable-fonts")]
-                    variation_data: self.variation_data(),
-                    color_line: ColorLine::NonVarColorLine(color_line),
-                }))
-            }
-            #[cfg(feature = "variable-fonts")]
-            5 => {
-                // PaintVarLinearGradient
-                let var_color_line_offset = s.read::<Offset24>()?;
-                let color_line = self.parse_var_color_line(
-                    offset + var_color_line_offset.to_usize(),
+            4..=9 => {
+                let color_line_offset = add_offset(offset, s.read::<Offset24>()?);
+                let (color_line, extend) = self.read_color_line(
+                    is_variable,
+                    color_line_offset,
+                    coords,
+                    stack,
                     foreground_color,
                 )?;
-                let mut var_s = s.clone();
-                var_s.advance(12);
-                let var_index_base = var_s.read::<u32>()?;
-
-                let deltas = self
-                    .variation_data()
-                    .read_deltas::<6>(var_index_base, coords);
-
-                painter.paint(Paint::LinearGradient(LinearGradient {
-                    x0: s.read::<i16>()? as f32 + deltas[0],
-                    y0: s.read::<i16>()? as f32 + deltas[1],
-                    x1: s.read::<i16>()? as f32 + deltas[2],
-                    y1: s.read::<i16>()? as f32 + deltas[3],
-                    x2: s.read::<i16>()? as f32 + deltas[4],
-                    y2: s.read::<i16>()? as f32 + deltas[5],
-                    extend: color_line.extend,
-                    variation_data: self.variation_data(),
-                    color_line: ColorLine::VarColorLine(color_line),
-                }))
-            }
-            6 => {
-                // PaintRadialGradient
-                let color_line_offset = s.read::<Offset24>()?;
-                let color_line =
-                    self.parse_color_line(offset + color_line_offset.to_usize(), foreground_color)?;
-                painter.paint(Paint::RadialGradient(RadialGradient {
-                    x0: s.read::<i16>()? as f32,
-                    y0: s.read::<i16>()? as f32,
-                    r0: s.read::<u16>()? as f32,
-                    x1: s.read::<i16>()? as f32,
-                    y1: s.read::<i16>()? as f32,
-                    r1: s.read::<u16>()? as f32,
-                    extend: color_line.extend,
-                    #[cfg(feature = "variable-fonts")]
-                    variation_data: self.variation_data(),
-                    color_line: ColorLine::NonVarColorLine(color_line),
-                }))
-            }
-            #[cfg(feature = "variable-fonts")]
-            7 => {
-                // PaintVarRadialGradient
-                let color_line_offset = s.read::<Offset24>()?;
-                let color_line = self.parse_var_color_line(
-                    offset + color_line_offset.to_usize(),
-                    foreground_color,
-                )?;
-
-                let mut var_s = s.clone();
-                var_s.advance(12);
-                let var_index_base = var_s.read::<u32>()?;
-
-                let deltas = self
-                    .variation_data()
-                    .read_deltas::<6>(var_index_base, coords);
-
-                painter.paint(Paint::RadialGradient(RadialGradient {
-                    x0: s.read::<i16>()? as f32 + deltas[0],
-                    y0: s.read::<i16>()? as f32 + deltas[1],
-                    r0: s.read::<u16>()? as f32 + deltas[2],
-                    x1: s.read::<i16>()? as f32 + deltas[3],
-                    y1: s.read::<i16>()? as f32 + deltas[4],
-                    r1: s.read::<u16>()? as f32 + deltas[5],
-                    extend: color_line.extend,
-                    variation_data: self.variation_data(),
-                    color_line: ColorLine::VarColorLine(color_line),
-                }))
-            }
-            8 => {
-                // PaintSweepGradient
-                let color_line_offset = s.read::<Offset24>()?;
-                let color_line =
-                    self.parse_color_line(offset + color_line_offset.to_usize(), foreground_color)?;
-                painter.paint(Paint::SweepGradient(SweepGradient {
-                    center_x: s.read::<i16>()? as f32,
-                    center_y: s.read::<i16>()? as f32,
-                    start_angle: s.read::<F2DOT14>()?.to_f32(),
-                    end_angle: s.read::<F2DOT14>()?.to_f32(),
-                    extend: color_line.extend,
-                    color_line: ColorLine::NonVarColorLine(color_line),
-                    #[cfg(feature = "variable-fonts")]
-                    variation_data: self.variation_data(),
-                }))
-            }
-            #[cfg(feature = "variable-fonts")]
-            9 => {
-                // PaintVarSweepGradient
-                let color_line_offset = s.read::<Offset24>()?;
-                let color_line = self.parse_var_color_line(
-                    offset + color_line_offset.to_usize(),
-                    foreground_color,
-                )?;
-
-                let mut var_s = s.clone();
-                var_s.advance(8);
-                let var_index_base = var_s.read::<u32>()?;
-
-                let deltas = self
-                    .variation_data()
-                    .read_deltas::<4>(var_index_base, coords);
-
-                painter.paint(Paint::SweepGradient(SweepGradient {
-                    center_x: s.read::<i16>()? as f32 + deltas[0],
-                    center_y: s.read::<i16>()? as f32 + deltas[1],
-                    start_angle: s.read::<F2DOT14>()?.apply_float_delta(deltas[2]),
-                    end_angle: s.read::<F2DOT14>()?.apply_float_delta(deltas[3]),
-                    extend: color_line.extend,
-                    color_line: ColorLine::VarColorLine(color_line),
-                    variation_data: self.variation_data(),
-                }))
+                let paint = match format {
+                    4 | 5 => self.read_linear_gradient(
+                        is_variable,
+                        &mut s,
+                        color_line,
+                        extend,
+                        coords,
+                        stack,
+                    )?,
+                    6 | 7 => self.read_radial_gradient(
+                        is_variable,
+                        &mut s,
+                        color_line,
+                        extend,
+                        coords,
+                        stack,
+                    )?,
+                    _ => self.read_sweep_gradient(
+                        is_variable,
+                        &mut s,
+                        color_line,
+                        extend,
+                        coords,
+                        stack,
+                    )?,
+                };
+                painter.paint(paint);
+                Some(Node::Leaf)
             }
             10 => {
                 // PaintGlyph
-                let paint_offset = s.read::<Offset24>()?;
-                let glyph_id = s.read::<GlyphId>()?;
-                painter.outline_glyph(glyph_id);
-                painter.push_clip();
-
-                self.parse_paint(
-                    offset + paint_offset.to_usize(),
-                    palette,
-                    painter,
-                    recursion_stack,
-                    #[cfg(feature = "variable-fonts")]
-                    coords,
-                    foreground_color,
-                );
-
-                painter.pop_clip();
+                Some(Node::Glyph {
+                    paint_offset: add_offset(offset, s.read::<Offset24>()?),
+                    glyph_id: s.read::<GlyphId>()?,
+                })
             }
             11 => {
                 // PaintColrGlyph
-                let glyph_id = s.read::<GlyphId>()?;
-                self.paint_impl(
-                    glyph_id,
-                    palette,
-                    painter,
-                    recursion_stack,
-                    #[cfg(feature = "variable-fonts")]
-                    coords,
-                    foreground_color,
-                );
+                Some(Node::ColrGlyph(s.read::<GlyphId>()?))
             }
-            12 => {
-                // PaintTransform
-                let paint_offset = s.read::<Offset24>()?;
-                let ts_offset = s.read::<Offset24>()?;
-                let mut s = Stream::new_at(self.data, offset + ts_offset.to_usize())?;
-                let ts = Transform {
-                    a: s.read::<Fixed>().map(|n| n.0)?,
-                    b: s.read::<Fixed>().map(|n| n.0)?,
-                    c: s.read::<Fixed>().map(|n| n.0)?,
-                    d: s.read::<Fixed>().map(|n| n.0)?,
-                    e: s.read::<Fixed>().map(|n| n.0)?,
-                    f: s.read::<Fixed>().map(|n| n.0)?,
-                };
-
-                painter.push_transform(ts);
-                self.parse_paint(
-                    offset + paint_offset.to_usize(),
-                    palette,
-                    painter,
-                    recursion_stack,
-                    #[cfg(feature = "variable-fonts")]
-                    coords,
-                    foreground_color,
-                );
-                painter.pop_transform();
+            12..=31 => self.read_transform(format, is_variable, offset, &mut s, coords, stack),
+            32 => {
+                // PaintComposite
+                Some(Node::Composite {
+                    source_offset: add_offset(offset, s.read::<Offset24>()?),
+                    mode: s.read::<CompositeMode>()?,
+                    backdrop_offset: add_offset(offset, s.read::<Offset24>()?),
+                })
             }
-            #[cfg(feature = "variable-fonts")]
-            13 => {
-                // PaintVarTransform
-                let paint_offset = s.read::<Offset24>()?;
-                let ts_offset = s.read::<Offset24>()?;
-                let mut s = Stream::new_at(self.data, offset + ts_offset.to_usize())?;
+            _ => Some(Node::Leaf),
+        }
+    }
 
-                let mut var_s = s.clone();
-                var_s.advance(24);
-                let var_index_base = var_s.read::<u32>()?;
+    /// Parses paints from PaintTransform to PaintVarSkewAroundCenter.
+    #[inline(never)]
+    fn read_transform(
+        &self,
+        format: u8,
+        is_variable: bool,
+        offset: usize,
+        s: &mut Stream,
+        coords: Coords,
+        stack: &mut RecursionStack,
+    ) -> Option<Node> {
+        let paint_offset = add_offset(offset, s.read::<Offset24>()?);
 
-                let deltas = self
-                    .variation_data()
-                    .read_deltas::<6>(var_index_base, coords);
-
-                let ts = Transform {
+        let (transform, center) = match format {
+            12 | 13 => {
+                // PaintTransform, PaintVarTransform
+                let ts_offset = add_offset(offset, s.read::<Offset24>()?);
+                let mut s = Stream::new_at(self.data, ts_offset)?;
+                let deltas = self.read_deltas::<6>(is_variable, &s, 24, coords, stack)?;
+                let transform = Transform {
                     a: s.read::<Fixed>()?.apply_float_delta(deltas[0]),
                     b: s.read::<Fixed>()?.apply_float_delta(deltas[1]),
                     c: s.read::<Fixed>()?.apply_float_delta(deltas[2]),
@@ -1310,496 +1226,210 @@ impl<'a> Table<'a> {
                     e: s.read::<Fixed>()?.apply_float_delta(deltas[4]),
                     f: s.read::<Fixed>()?.apply_float_delta(deltas[5]),
                 };
-
-                painter.push_transform(ts);
-                self.parse_paint(
-                    offset + paint_offset.to_usize(),
-                    palette,
-                    painter,
-                    recursion_stack,
-                    coords,
-                    foreground_color,
-                );
-                painter.pop_transform();
+                (transform, None)
             }
-            14 => {
-                // PaintTranslate
-                let paint_offset = s.read::<Offset24>()?;
-                let tx = f32::from(s.read::<i16>()?);
-                let ty = f32::from(s.read::<i16>()?);
-
-                painter.push_transform(Transform::new_translate(tx, ty));
-                self.parse_paint(
-                    offset + paint_offset.to_usize(),
-                    palette,
-                    painter,
-                    recursion_stack,
-                    #[cfg(feature = "variable-fonts")]
-                    coords,
-                    foreground_color,
-                );
-                painter.pop_transform();
-            }
-            #[cfg(feature = "variable-fonts")]
-            15 => {
-                // PaintVarTranslate
-                let paint_offset = s.read::<Offset24>()?;
-
-                let mut var_s = s.clone();
-                var_s.advance(4);
-                let var_index_base = var_s.read::<u32>()?;
-
-                let deltas = self
-                    .variation_data()
-                    .read_deltas::<2>(var_index_base, coords);
-
+            14 | 15 => {
+                // PaintTranslate, PaintVarTranslate
+                let deltas = self.read_deltas::<2>(is_variable, s, 4, coords, stack)?;
                 let tx = f32::from(s.read::<i16>()?) + deltas[0];
                 let ty = f32::from(s.read::<i16>()?) + deltas[1];
-
-                painter.push_transform(Transform::new_translate(tx, ty));
-                self.parse_paint(
-                    offset + paint_offset.to_usize(),
-                    palette,
-                    painter,
-                    recursion_stack,
-                    coords,
-                    foreground_color,
-                );
-                painter.pop_transform();
+                (Transform::new_translate(tx, ty), None)
             }
-            16 => {
-                // PaintScale
-                let paint_offset = s.read::<Offset24>()?;
-                let sx = s.read::<F2DOT14>()?.to_f32();
-                let sy = s.read::<F2DOT14>()?.to_f32();
-
-                painter.push_transform(Transform::new_scale(sx, sy));
-                self.parse_paint(
-                    offset + paint_offset.to_usize(),
-                    palette,
-                    painter,
-                    recursion_stack,
-                    #[cfg(feature = "variable-fonts")]
-                    coords,
-                    foreground_color,
-                );
-                painter.pop_transform();
+            // The rest consists of one or two factors, optionally followed by a center.
+            20..=27 => {
+                // PaintScaleUniform, PaintRotate
+                let has_center = matches!(format, 22 | 23 | 26 | 27);
+                let fields_len = if has_center { 6 } else { 2 };
+                let deltas = self.read_deltas::<3>(is_variable, s, fields_len, coords, stack)?;
+                let factor = s.read::<F2DOT14>()?.apply_float_delta(deltas[0]);
+                let transform = if format < 24 {
+                    Transform::new_scale(factor, factor)
+                } else {
+                    Transform::new_rotate(factor)
+                };
+                (transform, read_center(has_center, s, deltas[1], deltas[2])?)
             }
+            _ => {
+                // PaintScale, PaintSkew
+                let has_center = matches!(format, 18 | 19 | 30 | 31);
+                let fields_len = if has_center { 8 } else { 4 };
+                let deltas = self.read_deltas::<4>(is_variable, s, fields_len, coords, stack)?;
+                let x = s.read::<F2DOT14>()?.apply_float_delta(deltas[0]);
+                let y = s.read::<F2DOT14>()?.apply_float_delta(deltas[1]);
+                let transform = if format < 20 {
+                    Transform::new_scale(x, y)
+                } else {
+                    Transform::new_skew(x, y)
+                };
+                (transform, read_center(has_center, s, deltas[2], deltas[3])?)
+            }
+        };
+
+        Some(Node::Transform {
+            transform,
+            center,
+            paint_offset,
+        })
+    }
+
+    #[inline(never)]
+    fn read_linear_gradient(
+        &self,
+        is_variable: bool,
+        s: &mut Stream,
+        color_line: ColorLine<'a>,
+        extend: GradientExtend,
+        coords: Coords,
+        stack: &mut RecursionStack,
+    ) -> Option<Paint<'a>> {
+        let deltas = self.read_deltas::<6>(is_variable, s, 12, coords, stack)?;
+        Some(Paint::LinearGradient(LinearGradient {
+            x0: f32::from(s.read::<i16>()?) + deltas[0],
+            y0: f32::from(s.read::<i16>()?) + deltas[1],
+            x1: f32::from(s.read::<i16>()?) + deltas[2],
+            y1: f32::from(s.read::<i16>()?) + deltas[3],
+            x2: f32::from(s.read::<i16>()?) + deltas[4],
+            y2: f32::from(s.read::<i16>()?) + deltas[5],
+            extend,
             #[cfg(feature = "variable-fonts")]
-            17 => {
-                // PaintVarScale
-                let paint_offset = s.read::<Offset24>()?;
+            variation_data: self.variation_data(),
+            color_line,
+        }))
+    }
 
-                let mut var_s = s.clone();
-                var_s.advance(4);
-                let var_index_base = var_s.read::<u32>()?;
-
-                let deltas = self
-                    .variation_data()
-                    .read_deltas::<2>(var_index_base, coords);
-
-                let sx = s.read::<F2DOT14>()?.apply_float_delta(deltas[0]);
-                let sy = s.read::<F2DOT14>()?.apply_float_delta(deltas[1]);
-
-                painter.push_transform(Transform::new_scale(sx, sy));
-                self.parse_paint(
-                    offset + paint_offset.to_usize(),
-                    palette,
-                    painter,
-                    recursion_stack,
-                    coords,
-                    foreground_color,
-                );
-                painter.pop_transform();
-            }
-            18 => {
-                // PaintScaleAroundCenter
-                let paint_offset = s.read::<Offset24>()?;
-                let sx = s.read::<F2DOT14>()?.to_f32();
-                let sy = s.read::<F2DOT14>()?.to_f32();
-                let center_x = f32::from(s.read::<i16>()?);
-                let center_y = f32::from(s.read::<i16>()?);
-
-                painter.push_transform(Transform::new_translate(center_x, center_y));
-                painter.push_transform(Transform::new_scale(sx, sy));
-                painter.push_transform(Transform::new_translate(-center_x, -center_y));
-                self.parse_paint(
-                    offset + paint_offset.to_usize(),
-                    palette,
-                    painter,
-                    recursion_stack,
-                    #[cfg(feature = "variable-fonts")]
-                    coords,
-                    foreground_color,
-                );
-                painter.pop_transform();
-                painter.pop_transform();
-                painter.pop_transform();
-            }
+    #[inline(never)]
+    fn read_radial_gradient(
+        &self,
+        is_variable: bool,
+        s: &mut Stream,
+        color_line: ColorLine<'a>,
+        extend: GradientExtend,
+        coords: Coords,
+        stack: &mut RecursionStack,
+    ) -> Option<Paint<'a>> {
+        let deltas = self.read_deltas::<6>(is_variable, s, 12, coords, stack)?;
+        Some(Paint::RadialGradient(RadialGradient {
+            x0: f32::from(s.read::<i16>()?) + deltas[0],
+            y0: f32::from(s.read::<i16>()?) + deltas[1],
+            r0: f32::from(s.read::<u16>()?) + deltas[2],
+            x1: f32::from(s.read::<i16>()?) + deltas[3],
+            y1: f32::from(s.read::<i16>()?) + deltas[4],
+            r1: f32::from(s.read::<u16>()?) + deltas[5],
+            extend,
             #[cfg(feature = "variable-fonts")]
-            19 => {
-                // PaintVarScaleAroundCenter
-                let paint_offset = s.read::<Offset24>()?;
+            variation_data: self.variation_data(),
+            color_line,
+        }))
+    }
 
-                let mut var_s = s.clone();
-                var_s.advance(8);
-                let var_index_base = var_s.read::<u32>()?;
-
-                let deltas = self
-                    .variation_data()
-                    .read_deltas::<4>(var_index_base, coords);
-
-                let sx = s.read::<F2DOT14>()?.apply_float_delta(deltas[0]);
-                let sy = s.read::<F2DOT14>()?.apply_float_delta(deltas[1]);
-                let center_x = f32::from(s.read::<i16>()?) + deltas[2];
-                let center_y = f32::from(s.read::<i16>()?) + deltas[3];
-
-                painter.push_transform(Transform::new_translate(center_x, center_y));
-                painter.push_transform(Transform::new_scale(sx, sy));
-                painter.push_transform(Transform::new_translate(-center_x, -center_y));
-                self.parse_paint(
-                    offset + paint_offset.to_usize(),
-                    palette,
-                    painter,
-                    recursion_stack,
-                    coords,
-                    foreground_color,
-                );
-                painter.pop_transform();
-                painter.pop_transform();
-                painter.pop_transform();
-            }
-            20 => {
-                // PaintScaleUniform
-                let paint_offset = s.read::<Offset24>()?;
-                let scale = s.read::<F2DOT14>()?.to_f32();
-
-                painter.push_transform(Transform::new_scale(scale, scale));
-                self.parse_paint(
-                    offset + paint_offset.to_usize(),
-                    palette,
-                    painter,
-                    recursion_stack,
-                    #[cfg(feature = "variable-fonts")]
-                    coords,
-                    foreground_color,
-                );
-                painter.pop_transform();
-            }
+    #[inline(never)]
+    fn read_sweep_gradient(
+        &self,
+        is_variable: bool,
+        s: &mut Stream,
+        color_line: ColorLine<'a>,
+        extend: GradientExtend,
+        coords: Coords,
+        stack: &mut RecursionStack,
+    ) -> Option<Paint<'a>> {
+        let deltas = self.read_deltas::<4>(is_variable, s, 8, coords, stack)?;
+        Some(Paint::SweepGradient(SweepGradient {
+            center_x: f32::from(s.read::<i16>()?) + deltas[0],
+            center_y: f32::from(s.read::<i16>()?) + deltas[1],
+            start_angle: s.read::<F2DOT14>()?.apply_float_delta(deltas[2]),
+            end_angle: s.read::<F2DOT14>()?.apply_float_delta(deltas[3]),
+            extend,
+            color_line,
             #[cfg(feature = "variable-fonts")]
-            21 => {
-                // PaintVarScaleUniform
-                let paint_offset = s.read::<Offset24>()?;
+            variation_data: self.variation_data(),
+        }))
+    }
 
-                let mut var_s = s.clone();
-                var_s.advance(2);
-                let var_index_base = var_s.read::<u32>()?;
-
-                let deltas = self
-                    .variation_data()
-                    .read_deltas::<1>(var_index_base, coords);
-
-                let scale = s.read::<F2DOT14>()?.apply_float_delta(deltas[0]);
-
-                painter.push_transform(Transform::new_scale(scale, scale));
-                self.parse_paint(
-                    offset + paint_offset.to_usize(),
-                    palette,
-                    painter,
-                    recursion_stack,
-                    coords,
-                    foreground_color,
-                );
-                painter.pop_transform();
-            }
-            22 => {
-                // PaintScaleUniformAroundCenter
-                let paint_offset = s.read::<Offset24>()?;
-                let scale = s.read::<F2DOT14>()?.to_f32();
-                let center_x = f32::from(s.read::<i16>()?);
-                let center_y = f32::from(s.read::<i16>()?);
-
-                painter.push_transform(Transform::new_translate(center_x, center_y));
-                painter.push_transform(Transform::new_scale(scale, scale));
-                painter.push_transform(Transform::new_translate(-center_x, -center_y));
-                self.parse_paint(
-                    offset + paint_offset.to_usize(),
-                    palette,
-                    painter,
-                    recursion_stack,
-                    #[cfg(feature = "variable-fonts")]
-                    coords,
-                    foreground_color,
-                );
-                painter.pop_transform();
-                painter.pop_transform();
-                painter.pop_transform();
-            }
-            #[cfg(feature = "variable-fonts")]
-            23 => {
-                // PaintVarScaleUniformAroundCenter
-                let paint_offset = s.read::<Offset24>()?;
-
-                let mut var_s = s.clone();
-                var_s.advance(6);
-                let var_index_base = var_s.read::<u32>()?;
-
-                let deltas = self
-                    .variation_data()
-                    .read_deltas::<3>(var_index_base, coords);
-
-                let scale = s.read::<F2DOT14>()?.apply_float_delta(deltas[0]);
-                let center_x = f32::from(s.read::<i16>()?) + deltas[1];
-                let center_y = f32::from(s.read::<i16>()?) + deltas[2];
-
-                painter.push_transform(Transform::new_translate(center_x, center_y));
-                painter.push_transform(Transform::new_scale(scale, scale));
-                painter.push_transform(Transform::new_translate(-center_x, -center_y));
-                self.parse_paint(
-                    offset + paint_offset.to_usize(),
-                    palette,
-                    painter,
-                    recursion_stack,
-                    coords,
-                    foreground_color,
-                );
-                painter.pop_transform();
-                painter.pop_transform();
-                painter.pop_transform();
-            }
-            24 => {
-                // PaintRotate
-                let paint_offset = s.read::<Offset24>()?;
-                let angle = s.read::<F2DOT14>()?.to_f32();
-
-                painter.push_transform(Transform::new_rotate(angle));
-                self.parse_paint(
-                    offset + paint_offset.to_usize(),
-                    palette,
-                    painter,
-                    recursion_stack,
-                    #[cfg(feature = "variable-fonts")]
-                    coords,
-                    foreground_color,
-                );
-                painter.pop_transform();
-            }
-            #[cfg(feature = "variable-fonts")]
-            25 => {
-                // PaintVarRotate
-                let paint_offset = s.read::<Offset24>()?;
-
-                let mut var_s = s.clone();
-                var_s.advance(2);
-                let var_index_base = var_s.read::<u32>()?;
-
-                let deltas = self
-                    .variation_data()
-                    .read_deltas::<1>(var_index_base, coords);
-
-                let angle = s.read::<F2DOT14>()?.apply_float_delta(deltas[0]);
-
-                painter.push_transform(Transform::new_rotate(angle));
-                self.parse_paint(
-                    offset + paint_offset.to_usize(),
-                    palette,
-                    painter,
-                    recursion_stack,
-                    coords,
-                    foreground_color,
-                );
-                painter.pop_transform();
-            }
-            26 => {
-                // PaintRotateAroundCenter
-                let paint_offset = s.read::<Offset24>()?;
-                let angle = s.read::<F2DOT14>()?.to_f32();
-                let center_x = f32::from(s.read::<i16>()?);
-                let center_y = f32::from(s.read::<i16>()?);
-
-                painter.push_transform(Transform::new_translate(center_x, center_y));
-                painter.push_transform(Transform::new_rotate(angle));
-                painter.push_transform(Transform::new_translate(-center_x, -center_y));
-                self.parse_paint(
-                    offset + paint_offset.to_usize(),
-                    palette,
-                    painter,
-                    recursion_stack,
-                    #[cfg(feature = "variable-fonts")]
-                    coords,
-                    foreground_color,
-                );
-                painter.pop_transform();
-                painter.pop_transform();
-                painter.pop_transform();
-            }
-            #[cfg(feature = "variable-fonts")]
-            27 => {
-                // PaintVarRotateAroundCenter
-                let paint_offset = s.read::<Offset24>()?;
-
-                let mut var_s = s.clone();
-                var_s.advance(6);
-                let var_index_base = var_s.read::<u32>()?;
-
-                let deltas = self
-                    .variation_data()
-                    .read_deltas::<3>(var_index_base, coords);
-
-                let angle = s.read::<F2DOT14>()?.apply_float_delta(deltas[0]);
-                let center_x = f32::from(s.read::<i16>()?) + deltas[1];
-                let center_y = f32::from(s.read::<i16>()?) + deltas[2];
-
-                painter.push_transform(Transform::new_translate(center_x, center_y));
-                painter.push_transform(Transform::new_rotate(angle));
-                painter.push_transform(Transform::new_translate(-center_x, -center_y));
-                self.parse_paint(
-                    offset + paint_offset.to_usize(),
-                    palette,
-                    painter,
-                    recursion_stack,
-                    coords,
-                    foreground_color,
-                );
-                painter.pop_transform();
-                painter.pop_transform();
-                painter.pop_transform();
-            }
-            28 => {
-                // PaintSkew
-                let paint_offset = s.read::<Offset24>()?;
-                let skew_x = s.read::<F2DOT14>()?.to_f32();
-                let skew_y = s.read::<F2DOT14>()?.to_f32();
-
-                painter.push_transform(Transform::new_skew(skew_x, skew_y));
-                self.parse_paint(
-                    offset + paint_offset.to_usize(),
-                    palette,
-                    painter,
-                    recursion_stack,
-                    #[cfg(feature = "variable-fonts")]
-                    coords,
-                    foreground_color,
-                );
-                painter.pop_transform();
-            }
-            #[cfg(feature = "variable-fonts")]
-            29 => {
-                // PaintVarSkew
-                let paint_offset = s.read::<Offset24>()?;
-
-                let mut var_s = s.clone();
-                var_s.advance(4);
-                let var_index_base = var_s.read::<u32>()?;
-
-                let deltas = self
-                    .variation_data()
-                    .read_deltas::<2>(var_index_base, coords);
-
-                let skew_x = s.read::<F2DOT14>()?.apply_float_delta(deltas[0]);
-                let skew_y = s.read::<F2DOT14>()?.apply_float_delta(deltas[1]);
-
-                painter.push_transform(Transform::new_skew(skew_x, skew_y));
-                self.parse_paint(
-                    offset + paint_offset.to_usize(),
-                    palette,
-                    painter,
-                    recursion_stack,
-                    coords,
-                    foreground_color,
-                );
-                painter.pop_transform();
-            }
-            30 => {
-                // PaintSkewAroundCenter
-                let paint_offset = s.read::<Offset24>()?;
-                let skew_x = s.read::<F2DOT14>()?.to_f32();
-                let skew_y = s.read::<F2DOT14>()?.to_f32();
-                let center_x = f32::from(s.read::<i16>()?);
-                let center_y = f32::from(s.read::<i16>()?);
-
-                painter.push_transform(Transform::new_translate(center_x, center_y));
-                painter.push_transform(Transform::new_skew(skew_x, skew_y));
-                painter.push_transform(Transform::new_translate(-center_x, -center_y));
-                self.parse_paint(
-                    offset + paint_offset.to_usize(),
-                    palette,
-                    painter,
-                    recursion_stack,
-                    #[cfg(feature = "variable-fonts")]
-                    coords,
-                    foreground_color,
-                );
-                painter.pop_transform();
-                painter.pop_transform();
-                painter.pop_transform();
-            }
-            #[cfg(feature = "variable-fonts")]
-            31 => {
-                // PaintVarSkewAroundCenter
-                let paint_offset = s.read::<Offset24>()?;
-
-                let mut var_s = s.clone();
-                var_s.advance(8);
-                let var_index_base = var_s.read::<u32>()?;
-
-                let deltas = self
-                    .variation_data()
-                    .read_deltas::<4>(var_index_base, coords);
-
-                let skew_x = s.read::<F2DOT14>()?.apply_float_delta(deltas[0]);
-                let skew_y = s.read::<F2DOT14>()?.apply_float_delta(deltas[1]);
-                let center_x = f32::from(s.read::<i16>()?) + deltas[2];
-                let center_y = f32::from(s.read::<i16>()?) + deltas[3];
-
-                painter.push_transform(Transform::new_translate(center_x, center_y));
-                painter.push_transform(Transform::new_skew(skew_x, skew_y));
-                painter.push_transform(Transform::new_translate(-center_x, -center_y));
-                self.parse_paint(
-                    offset + paint_offset.to_usize(),
-                    palette,
-                    painter,
-                    recursion_stack,
-                    coords,
-                    foreground_color,
-                );
-                painter.pop_transform();
-                painter.pop_transform();
-                painter.pop_transform();
-            }
-            32 => {
-                // PaintComposite
-                let source_paint_offset = s.read::<Offset24>()?;
-                let composite_mode = s.read::<CompositeMode>()?;
-                let backdrop_paint_offset = s.read::<Offset24>()?;
-
-                painter.push_layer(CompositeMode::SourceOver);
-                self.parse_paint(
-                    offset + backdrop_paint_offset.to_usize(),
-                    palette,
-                    painter,
-                    recursion_stack,
-                    #[cfg(feature = "variable-fonts")]
-                    coords,
-                    foreground_color,
-                );
-                painter.push_layer(composite_mode);
-                self.parse_paint(
-                    offset + source_paint_offset.to_usize(),
-                    palette,
-                    painter,
-                    recursion_stack,
-                    #[cfg(feature = "variable-fonts")]
-                    coords,
-                    foreground_color,
-                );
-                painter.pop_layer();
-                painter.pop_layer();
-            }
-            _ => {}
+    /// Returns `N` deltas for the fields of a variable paint.
+    ///
+    /// `s` must be at the first field. The base index follows after `fields_len` bytes.
+    /// All deltas of a non-variable paint are zero.
+    fn read_deltas<const N: usize>(
+        &self,
+        is_variable: bool,
+        s: &Stream,
+        fields_len: usize,
+        coords: Coords,
+        stack: &mut RecursionStack,
+    ) -> Option<[f32; N]> {
+        if !is_variable {
+            return Some([0.0; N]);
         }
 
+        #[cfg(feature = "variable-fonts")]
+        {
+            let mut s = s.clone();
+            s.advance(fields_len);
+            let var_index_base = s.read::<u32>()?;
+            self.spend_deltas(N as u32, coords, stack)?;
+            Some(
+                self.variation_data()
+                    .read_deltas::<N>(var_index_base, coords),
+            )
+        }
+
+        #[cfg(not(feature = "variable-fonts"))]
+        {
+            let _ = (s, fields_len, coords, stack);
+            Some([0.0; N])
+        }
+    }
+
+    /// Accounts for resolving `n` deltas.
+    fn spend_deltas(&self, n: u32, coords: Coords, stack: &mut RecursionStack) -> Option<()> {
+        #[cfg(feature = "variable-fonts")]
+        if let Some(ref store) = self.item_variation_store {
+            if !coords.is_empty() {
+                // Resolving a delta requires evaluating each of its regions on each axis. There
+                // are just a few of them in a real font, but there can be up to 65535.
+                let regions = *stack
+                    .max_regions
+                    .get_or_insert_with(|| u32::from(store.max_region_count()));
+                let cost = n
+                    .saturating_mul(regions)
+                    .saturating_mul(coords.len() as u32);
+                stack.spend(cost)?;
+            }
+        }
+
+        #[cfg(not(feature = "variable-fonts"))]
+        let _ = (n, coords, stack);
+
         Some(())
+    }
+
+    #[inline(never)]
+    fn read_color_line(
+        &self,
+        is_variable: bool,
+        offset: usize,
+        coords: Coords,
+        stack: &mut RecursionStack,
+        foreground_color: RgbaColor,
+    ) -> Option<(ColorLine<'a>, GradientExtend)> {
+        // The caller will most likely iterate over all color stops, so account for them here.
+        #[cfg(feature = "variable-fonts")]
+        if is_variable {
+            let line = self.parse_var_color_line(offset, foreground_color)?;
+            let stops = u32::from(line.colors.len());
+            stack.spend(stops)?;
+            self.spend_deltas(stops * 2, coords, stack)?;
+            let extend = line.extend;
+            return Some((ColorLine::VarColorLine(line), extend));
+        }
+
+        #[cfg(not(feature = "variable-fonts"))]
+        let _ = (is_variable, coords);
+
+        let line = self.parse_color_line(offset, foreground_color)?;
+        stack.spend(u32::from(line.colors.len()))?;
+        let extend = line.extend;
+        Some((ColorLine::NonVarColorLine(line), extend))
     }
 
     fn parse_color_line(
@@ -1838,6 +1468,61 @@ impl<'a> Table<'a> {
     }
 }
 
+/// Normalized variation coordinates, when supported.
+#[cfg(feature = "variable-fonts")]
+type Coords<'a> = &'a [NormalizedCoordinate];
+#[cfg(not(feature = "variable-fonts"))]
+type Coords = ();
+
+/// A parsed paint table that has children. All offsets are from the start of the `COLR` table.
+enum Node {
+    /// Has no children, was already painted or isn't supported.
+    Leaf,
+    Layers {
+        first: u32,
+        count: u8,
+    },
+    Glyph {
+        glyph_id: GlyphId,
+        paint_offset: usize,
+    },
+    ColrGlyph(GlyphId),
+    Transform {
+        transform: Transform,
+        /// The transform is applied around this point, when set.
+        center: Option<(f32, f32)>,
+        paint_offset: usize,
+    },
+    Composite {
+        mode: CompositeMode,
+        source_offset: usize,
+        backdrop_offset: usize,
+    },
+}
+
+/// Adds offsets. An overflow, which is possible only on 32-bit targets, results in an offset past
+/// the end of the table, just like any other too large value.
+#[inline]
+fn add_offset(base: usize, offset: impl Offset) -> usize {
+    base.saturating_add(offset.to_usize())
+}
+
+/// The outer `None` indicates a parsing error.
+fn read_center(
+    has_center: bool,
+    s: &mut Stream,
+    x_delta: f32,
+    y_delta: f32,
+) -> Option<Option<(f32, f32)>> {
+    if !has_center {
+        return Some(None);
+    }
+
+    let x = f32::from(s.read::<i16>()?) + x_delta;
+    let y = f32::from(s.read::<i16>()?) + y_delta;
+    Some(Some((x, y)))
+}
+
 struct RecursionStack {
     // The limit of 64 is chosen arbitrarily and not from the spec. But we have to stop somewhere...
     stack: [usize; 64],
@@ -1847,25 +1532,56 @@ struct RecursionStack {
     // through multiple sibling branches, none of which individually cycles -- is not caught by it.
     // A chain of `PaintColrLayers` records where every layer slot at each level points at one
     // shared next-level record forces `branching^depth` calls while never re-entering the active
-    // path. This budget bounds the total number of `parse_paint` calls for one top-level `paint`
-    // call, independent of the DAG's branching factor.
+    // path. This budget bounds the total number of `parse_paint` calls and v0 layers for one
+    // top-level `paint` call, independent of the DAG's branching factor.
     visits_left: u32,
+    // The work per visit isn't constant. See `MAX_PAINT_WORK`.
+    work_left: u32,
+    /// Indicates that one of the limits above was hit.
+    exceeded: bool,
+    /// The largest number of regions a single delta can have. Resolved on demand.
+    #[cfg(feature = "variable-fonts")]
+    max_regions: Option<u32>,
 }
 
 // Not from the spec. HarfBuzz bounds the same traversal with `HB_MAX_GRAPH_EDGE_COUNT = 2048` and
 // renders real color fonts with it, so real paint graphs sit far below this; we keep more headroom
-// because we count nodes rather than edges. Matches `glyf::MAX_COMPONENT_VISITS`. ~keep
+// because we count nodes rather than edges. ~keep
 const MAX_PAINT_VISITS: u32 = 100_000;
 
+// Resolving variation deltas, searching for a clip box and iterating over color stops takes as long
+// as a font wants it to: up to millions of steps per visit. This is the limit for the sum of those
+// steps, each of which takes a few nanoseconds. Real fonts have just a few regions, clip boxes in
+// the thousands and usually below ten stops. ~keep
+const MAX_PAINT_WORK: u32 = 8_000_000;
+
 impl RecursionStack {
+    #[inline]
+    pub fn new() -> Self {
+        RecursionStack {
+            stack: [0; 64],
+            len: 0,
+            visits_left: MAX_PAINT_VISITS,
+            work_left: MAX_PAINT_WORK,
+            exceeded: false,
+            #[cfg(feature = "variable-fonts")]
+            max_regions: None,
+        }
+    }
+
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
     #[inline]
+    pub fn is_full(&self) -> bool {
+        self.len == self.stack.len()
+    }
+
+    #[inline]
     pub fn push(&mut self, offset: usize) -> Result<(), ()> {
-        if self.len == self.stack.len() {
+        if self.is_full() {
             Err(())
         } else {
             self.stack[self.len] = offset;
@@ -1889,14 +1605,33 @@ impl RecursionStack {
         self.len -= 1;
     }
 
+    /// Accounts for a paint or a layer. Returns `None` when there were too many of them.
     #[inline]
-    pub fn consume_visit(&mut self) -> Result<(), ()> {
+    pub fn visit(&mut self) -> Option<()> {
         match self.visits_left.checked_sub(1) {
-            Some(left) => {
+            Some(left) if !self.exceeded => {
                 self.visits_left = left;
-                Ok(())
+                Some(())
             }
-            None => Err(()),
+            _ => {
+                self.exceeded = true;
+                None
+            }
+        }
+    }
+
+    /// Accounts for `n` steps of work. Returns `None` when there were too many of them.
+    #[inline]
+    pub fn spend(&mut self, n: u32) -> Option<()> {
+        match self.work_left.checked_sub(n) {
+            Some(left) => {
+                self.work_left = left;
+                Some(())
+            }
+            None => {
+                self.exceeded = true;
+                None
+            }
         }
     }
 }

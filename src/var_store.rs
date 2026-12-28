@@ -62,6 +62,20 @@ impl<'a> ItemVariationStore<'a> {
         })
     }
 
+    /// Returns the largest number of regions among all variation data subtables.
+    pub fn max_region_count(&self) -> u16 {
+        self.data_offsets
+            .into_iter()
+            .filter_map(|offset| {
+                let mut s = Stream::new_at(self.data, usize::num_from(offset))?;
+                s.skip::<u16>(); // item_count
+                s.skip::<u16>(); // word_delta_count
+                s.read::<u16>()
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
     pub fn region_indices(&self, index: u16) -> Option<LazyArray16<'_, u16>> {
         // Offsets in bytes from the start of the item variation store
         // to each item variation data subtable.

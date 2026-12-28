@@ -6,11 +6,12 @@
 use std::num::NonZeroU16;
 use std::time::{Duration, Instant};
 
+use ttf_parser::colr::{ClipBox, CompositeMode, Paint, Painter};
 use ttf_parser::gpos::{Device, PairAdjustment, PositioningSubtable, SingleAdjustment};
 use ttf_parser::opentype_layout::LookupSubtable;
 use ttf_parser::{
-    CFFError, Face, GlyphId, LazyArray16, LazyArray32, NormalizedCoordinate, OutlineBuilder, Tag,
-    fonts_in_collection,
+    CFFError, Face, GlyphId, LazyArray16, LazyArray32, NormalizedCoordinate, OutlineBuilder,
+    RgbaColor, Tag, Transform, fonts_in_collection,
 };
 
 fn be16(v: u16) -> [u8; 2] {
@@ -993,4 +994,270 @@ fn gvar_variation_data_is_bounded() {
         let coords = [NormalizedCoordinate::from(1.0f32)];
         bounded(|| gvar.outline(glyf, &coords, GlyphId(2), &mut Count::default()));
     });
+}
+
+/// Records the names of the called methods.
+struct PaintLog(Vec<&'static str>);
+
+impl<'a> Painter<'a> for PaintLog {
+    fn outline_glyph(&mut self, _: GlyphId) {
+        self.0.push("outline");
+    }
+
+    fn paint(&mut self, _: Paint<'a>) {
+        self.0.push("paint");
+    }
+
+    fn push_clip(&mut self) {
+        self.0.push("push_clip");
+    }
+
+    fn push_clip_box(&mut self, _: ClipBox) {
+        self.0.push("push_clip");
+    }
+
+    fn pop_clip(&mut self) {
+        self.0.push("pop_clip");
+    }
+
+    fn push_layer(&mut self, _: CompositeMode) {
+        self.0.push("push_layer");
+    }
+
+    fn pop_layer(&mut self) {
+        self.0.push("pop_layer");
+    }
+
+    fn push_transform(&mut self, _: Transform) {
+        self.0.push("push_transform");
+    }
+
+    fn pop_transform(&mut self) {
+        self.0.push("pop_transform");
+    }
+}
+
+/// Paints a color glyph and returns the called painter's methods.
+fn paint(colr: &[u8], glyph_id: u16) -> (Option<()>, Vec<&'static str>) {
+    // One palette with one color.
+    let mut cpal = Vec::new();
+    for v in [0, 1, 1, 1, 0, 14, 0, 0, 0xFF] {
+        cpal.extend(be16(v));
+    }
+    let cpal = ttf_parser::cpal::Table::parse(&cpal).unwrap();
+    let colr = ttf_parser::colr::Table::parse(cpal, colr).unwrap();
+    let mut log = PaintLog(Vec::new());
+    let coords = [NormalizedCoordinate::from(1.0f32); 1];
+    let black = RgbaColor::new(0, 0, 0, 255);
+    let result = colr.paint(GlyphId(glyph_id), 0, &mut log, &coords, black);
+    (result, log.0)
+}
+
+const COLR_HEADER_LEN: u32 = 34;
+
+/// Builds a `COLR` v1 table without v0 data.
+///
+/// `glyphs` are offsets in `paints`. The rest is optional and is empty when missing.
+fn colr_v1(
+    glyphs: &[u32],
+    paints: &[u8],
+    layers: &[u32],
+    clip_list: &[u8],
+    var_index_map: &[u8],
+    variation_store: &[u8],
+) -> Vec<u8> {
+    // Layer offsets are from the start of the layer list, so it must be before the paints.
+    let layers_len = 4 + 4 * layers.len() as u32;
+    let glyphs_len = 4 + 6 * glyphs.len() as u32;
+    let mut body = be32(layers.len() as u32).to_vec();
+    for offset in layers {
+        body.extend(be32(layers_len + glyphs_len + offset));
+    }
+    body.extend(be32(glyphs.len() as u32));
+    for (i, offset) in glyphs.iter().enumerate() {
+        body.extend(be16(i as u16));
+        body.extend(be32(glyphs_len + offset));
+    }
+    body.extend(paints);
+
+    let mut d = be16(1).to_vec(); // version
+    d.extend([0; 12]); // no v0 data
+    d.extend(be32(COLR_HEADER_LEN + layers_len)); // base glyph list offset
+    d.extend(be32(COLR_HEADER_LEN)); // layer list offset
+    for part in [clip_list, var_index_map, variation_store] {
+        let offset = COLR_HEADER_LEN + body.len() as u32;
+        d.extend(be32(if part.is_empty() { 0 } else { offset }));
+        body.extend(part);
+    }
+    assert_eq!(d.len(), COLR_HEADER_LEN as usize);
+    d.extend(body);
+    d
+}
+
+const PAINT_SOLID: [u8; 5] = [2, 0xFF, 0xFF, 0x40, 0]; // foreground, opaque
+
+#[test]
+fn colr_v0_clips_are_balanced() {
+    let mut d = Vec::new();
+    d.extend(be16(0)); // version
+    d.extend(be16(1)); // number of glyphs
+    d.extend(be32(14));
+    d.extend(be32(20));
+    d.extend(be16(2)); // number of layers
+    d.extend([0, 0, 0, 0, 0, 2]); // glyph 0: layers 0 and 1
+    d.extend([0, 1, 0, 0]); // glyph 1, color 0
+    d.extend([0, 2, 0, 9]); // glyph 2 and a color that doesn't exist
+
+    let (result, log) = paint(&d, 0);
+    assert!(result.is_none());
+    assert_eq!(log, ["outline", "push_clip", "paint", "pop_clip"]);
+}
+
+/// Calls `f` in a thread with a small stack.
+fn with_small_stack(f: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .stack_size(STACK_SIZE)
+        .spawn(f)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+// `README.md` promises that this is enough, including a debug build. Exceeding it aborts the
+// process.
+const STACK_SIZE: usize = 256 * 1024;
+
+#[test]
+fn colr_paint_graph_does_not_need_a_large_stack() {
+    with_small_stack(|| {
+        // The next paint is right after the current one. The last one is at the maximum depth.
+        let mut translates = [14, 0, 0, 8, 0, 1, 0, 1].repeat(63);
+        translates.extend(PAINT_SOLID);
+        let (result, log) = paint(&colr_v1(&[0], &translates, &[], &[], &[], &[]), 0);
+        assert!(result.is_some());
+        assert_eq!(log.iter().filter(|c| **c == "paint").count(), 1);
+        assert_eq!(log.len(), 1 + 63 * 2);
+
+        // PaintColrGlyph involves more functions. Each glyph refers to the next one.
+        let mut paints = Vec::new();
+        for i in 1..64 {
+            paints.extend([11, 0, i]);
+        }
+        let glyphs: Vec<u32> = (0..64).map(|i| i * 3).collect();
+        paints.extend(PAINT_SOLID);
+        let (result, log) = paint(&colr_v1(&glyphs, &paints, &[], &[], &[], &[]), 0);
+        assert!(result.is_some());
+        assert_eq!(log, ["paint"]);
+    });
+}
+
+#[test]
+fn composite_glyphs_do_not_need_a_large_stack() {
+    with_small_stack(|| {
+        let mut glyphs = vec![simple_glyph(4)];
+        glyphs.extend((0..31).map(|child| composite_glyph(child, 1)));
+        let gvar = gvar(32, &variation_data(&[vec![0]]));
+        let gvar = ttf_parser::gvar::Table::parse(&gvar).unwrap();
+        with_glyf(&glyphs, |glyf| {
+            let coords = [NormalizedCoordinate::from(1.0f32)];
+            let mut count = Count::default();
+            assert!(glyf.outline(GlyphId(31), &mut count).is_some());
+            assert_eq!(count.0, 6);
+
+            let mut count = Count::default();
+            assert!(
+                gvar.outline(glyf, &coords, GlyphId(31), &mut count)
+                    .is_some()
+            );
+            assert_eq!(count.0, 6);
+        });
+    });
+}
+
+/// An item variation store with a single delta set, which has `regions` regions.
+fn variation_store(regions: u16) -> Vec<u8> {
+    let mut d = be16(1).to_vec(); // format
+    d.extend(be32(12)); // region list offset
+    d.extend(be16(1)); // number of variation data
+    d.extend(be32(22));
+    d.extend(be16(1)); // number of axes
+    d.extend(be16(1)); // number of regions
+    d.extend([0, 0, 0x40, 0, 0x40, 0]); // start, peak, end
+    d.extend(be16(1)); // number of items
+    d.extend(be16(0)); // number of word deltas
+    d.extend(be16(regions));
+    d.extend(vec![0; usize::from(regions) * 3]); // region indices and deltas
+    d
+}
+
+/// PaintColrLayers with 255 copies of a paint, each of which has 255 copies of the next one.
+fn fan_out(paint: &[u8]) -> (Vec<u8>, Vec<u32>) {
+    let mut paints = vec![1, 255, 0, 0, 0, 0];
+    paints.extend([1, 255, 0, 0, 0, 255]);
+    paints.extend(paint);
+    let mut layers = vec![6; 255];
+    layers.extend([12; 255]);
+    (paints, layers)
+}
+
+#[test]
+fn colr_work_is_bounded() {
+    // Maps all indices to the first delta set.
+    let map = [0, 0, 0, 1, 0];
+
+    // 65025 transforms with 6 deltas, each of which has 65535 regions.
+    let mut paint_var_transform = vec![13, 0, 0, 12, 0, 0, 7];
+    paint_var_transform.extend([0; 28]);
+    // 65025 gradients with 60000 color stops.
+    let mut paint_linear_gradient = vec![4, 0, 0, 16];
+    paint_linear_gradient.extend([0; 12]);
+    paint_linear_gradient.extend([0, 0xEA, 0x60]);
+    paint_linear_gradient.extend(vec![0; 6 * 60_000]);
+
+    for paint_table in [paint_var_transform, paint_linear_gradient] {
+        let (paints, layers) = fan_out(&paint_table);
+        let data = colr_v1(&[0], &paints, &layers, &[], &map, &variation_store(65535));
+        let (result, _) = bounded(|| paint(&data, 0));
+        assert!(result.is_none());
+    }
+
+    // 65025 color glyphs. Each of them requires a search in 100000 clip boxes.
+    let (mut paints, layers) = fan_out(&[11, 0, 1]);
+    let glyphs = [0, paints.len() as u32];
+    paints.extend(PAINT_SOLID);
+    let mut clip_list = vec![1]; // format
+    clip_list.extend(be32(100_000));
+    clip_list.extend([0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0].repeat(100_000));
+    let data = colr_v1(&glyphs, &paints, &layers, &clip_list, &[], &[]);
+    let (result, _) = bounded(|| paint(&data, 0));
+    assert!(result.is_none());
+
+    let (result, log) = paint(&data, 1);
+    assert!(result.is_some());
+    assert_eq!(log, ["paint"]);
+}
+
+#[test]
+fn colr_v0_layers_in_a_paint_graph_are_bounded() {
+    let (paints, layers) = fan_out(&[11, 0, 1]);
+    let mut data = colr_v1(&[0], &paints, &layers, &[], &[], &[]);
+    let len = data.len() as u32;
+    // The glyph 1 has 60000 v0 layers.
+    data[2..4].copy_from_slice(&be16(1));
+    data[4..8].copy_from_slice(&be32(len));
+    data[8..12].copy_from_slice(&be32(len + 6));
+    data[12..14].copy_from_slice(&be16(60_000));
+    data.extend(be16(1));
+    data.extend(be16(0));
+    data.extend(be16(60_000));
+    data.extend([0, 0, 0xFF, 0xFF].repeat(60_000));
+
+    // Four method calls per layer.
+    let (result, log) = bounded(|| paint(&data, 1));
+    assert!(result.is_some());
+    assert_eq!(log.len(), 60_000 * 4);
+
+    let (result, log) = bounded(|| paint(&data, 0));
+    assert!(result.is_none());
+    assert!(log.len() < 100_000 * 4);
 }
