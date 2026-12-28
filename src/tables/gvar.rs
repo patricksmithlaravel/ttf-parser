@@ -203,6 +203,8 @@ const MAX_STACK_TUPLES_LEN: u16 = 32;
 /// This is the only part of the `gvar` algorithm that actually allocates a data.
 /// This is probably unavoidable due to `gvar` structure,
 /// since we have to iterate all tuples in parallel.
+// The size difference is the point: the heap is only used when the stack isn't enough.
+#[allow(clippy::large_enum_variant)]
 enum VariationTuples<'a> {
     Stack {
         headers: [VariationTuple<'a>; MAX_STACK_TUPLES_LEN as usize],
@@ -883,16 +885,12 @@ mod packed_points {
                 deltas_are_words: false,
                 run_count: 100,
             }));
-            for _ in 0..100 {
-                data.push(2);
-            }
+            data.extend([2; 100]);
             data.push(gen_control(NewControl {
                 deltas_are_words: false,
                 run_count: 50,
             }));
-            for _ in 0..50 {
-                data.push(2);
-            }
+            data.extend([2; 50]);
             let points_iter = PackedPointsIter::new(&mut Stream::new(&data))
                 .unwrap()
                 .unwrap();

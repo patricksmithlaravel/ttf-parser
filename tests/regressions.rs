@@ -443,7 +443,7 @@ fn gpos_device_size_range_does_not_overflow() {
     // The whole range has 65536 sizes, which is one more than fits into u16.
     for format in 1..=3 {
         let mut device = vec![0, 0, 0xFF, 0xFF, 0, format];
-        device.extend(vec![0xFF; 0x10000 / 8 << format]);
+        device.extend(vec![0xFF; (0x10000 / 8) << format]);
         with_device(&device, |device| match device {
             Some(Device::Hinting(d)) => {
                 assert_eq!(d.x_delta(0xFFFF, Some((0xFFFF, 0))), Some(-1))
@@ -543,7 +543,7 @@ fn dict_matrix(matrix: [&str; 6]) -> Vec<u8> {
             .map(|c| if c == '.' { 0xA } else { c as u8 - b'0' })
             .collect();
         nibbles.push(0xF);
-        if nibbles.len() % 2 != 0 {
+        if !nibbles.len().is_multiple_of(2) {
             nibbles.push(0xF);
         }
         d.push(30);

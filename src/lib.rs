@@ -41,6 +41,7 @@ Font parsing starts with a [`Face`].
 #![allow(clippy::identity_op)] // we use it for readability
 #![allow(clippy::too_many_arguments)]
 #![allow(clippy::collapsible_else_if)]
+#![allow(clippy::collapsible_if)] // nested checks are easier to match against a spec
 #![allow(clippy::field_reassign_with_default)]
 #![allow(clippy::upper_case_acronyms)]
 #![allow(clippy::bool_assert_comparison)]

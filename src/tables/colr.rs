@@ -93,6 +93,8 @@ impl<'a> ClipList<'a> {
             let format = s.read::<u8>()?;
 
             #[cfg(not(feature = "variable-fonts"))]
+            let _ = format;
+            #[cfg(not(feature = "variable-fonts"))]
             let deltas = [0.0, 0.0, 0.0, 0.0];
             #[cfg(feature = "variable-fonts")]
             let deltas = if format == 2 {

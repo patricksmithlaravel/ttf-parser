@@ -101,12 +101,11 @@ fn process(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    if face.tables().colr.is_some() {
-        if let Some(total) = face.color_palettes() {
-            if args.colr_palette >= total.get() {
-                return Err(format!("only {} palettes are available", total).into());
-            }
-        }
+    if face.tables().colr.is_some()
+        && let Some(total) = face.color_palettes()
+        && args.colr_palette >= total.get()
+    {
+        return Err(format!("only {} palettes are available", total).into());
     }
 
     let num_glyphs = face.number_of_glyphs();
@@ -152,7 +151,7 @@ fn process(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         svg.write_attribute("y", &(y + cell_size - 4.0));
         svg.write_attribute("font-size", "36");
         svg.write_attribute("fill", "gray");
-        svg.write_text_fmt(format_args!("{}", &id));
+        svg.write_text_fmt(format_args!("{}", id));
         svg.end_element();
 
         if face.is_color_glyph(gid) {
