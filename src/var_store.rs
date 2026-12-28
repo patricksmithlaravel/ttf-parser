@@ -2,6 +2,8 @@
 //!
 //! <https://docs.microsoft.com/en-us/typography/opentype/spec/otvarcommonformats#item-variation-store>
 
+use core::convert::TryFrom;
+
 use crate::NormalizedCoordinate;
 use crate::parser::{FromData, LazyArray16, NumFrom, Stream};
 
@@ -94,12 +96,14 @@ impl<'a> ItemVariationStore<'a> {
         // From the spec: The length of the data for each row, in bytes, is
         // regionIndexCount + (wordDeltaCount & WORD_DELTA_COUNT_MASK)
         // if the LONG_WORDS flag is not set, or 2 x that amount if the flag is set.
-        let mut delta_set_len = word_delta_count + region_index_count;
+        //
+        // Both counts are raw u16s, so the length doesn't fit into one. ~keep
+        let mut delta_set_len = usize::from(word_delta_count) + usize::from(region_index_count);
         if has_long_words {
             delta_set_len *= 2;
         }
 
-        s.advance(usize::from(inner_index).checked_mul(usize::from(delta_set_len))?);
+        s.advance_checked(usize::from(inner_index).checked_mul(delta_set_len)?)?;
 
         let mut delta = 0.0;
         let mut i = 0;
@@ -139,9 +143,20 @@ pub struct VariationRegionList<'a> {
 impl<'a> VariationRegionList<'a> {
     #[inline]
     pub(crate) fn evaluate_region(&self, index: u16, coordinates: &[NormalizedCoordinate]) -> f32 {
+        // `index` is a raw value from the font. A region that doesn't exist must not contribute
+        // anything. In particular, the product must not wrap around to an existing one. ~keep
+        let start = match index.checked_mul(self.axis_count) {
+            Some(start) if start < self.regions.len() => start,
+            _ => return 0.0,
+        };
+
         let mut v = 1.0;
         for (i, coord) in coordinates.iter().enumerate() {
-            let region = match self.regions.get(index * self.axis_count + i as u16) {
+            let region = u16::try_from(i)
+                .ok()
+                .and_then(|i| start.checked_add(i))
+                .and_then(|i| self.regions.get(i));
+            let region = match region {
                 Some(r) => r,
                 None => return 0.0,
             };

@@ -324,3 +324,73 @@ fn cmap_codepoints_are_bounded() {
         assert_eq!(n, 0x10000);
     });
 }
+
+/// Builds an `HVAR` table with one variation region, in which each axis has a peak at 1.0.
+fn hvar(item_variation_data: &[u8], axis_count: u16) -> Vec<u8> {
+    let mut d = Vec::new();
+    d.extend(be32(0x00010000)); // version
+    d.extend(be32(20)); // variation store offset
+    d.extend([0; 12]); // no mappings
+
+    let region_list_len = 4 + 6 * u32::from(axis_count);
+    d.extend(be16(1)); // format
+    d.extend(be32(12)); // region list offset
+    d.extend(be16(1)); // number of item variation data
+    d.extend(be32(12 + region_list_len));
+    d.extend(be16(axis_count));
+    d.extend(be16(1)); // number of regions
+    for _ in 0..axis_count {
+        d.extend([0, 0, 0x40, 0, 0x40, 0]); // start, peak, end
+    }
+    d.extend(item_variation_data);
+    d
+}
+
+#[test]
+fn variation_region_index_does_not_wrap_around() {
+    let advance_offset = |region_index: u16| {
+        let mut item = Vec::new();
+        item.extend(be16(1)); // number of items
+        item.extend(be16(0)); // number of word deltas
+        item.extend(be16(1)); // number of regions
+        item.extend(be16(region_index));
+        item.push(100); // delta
+        let data = hvar(&item, 2);
+        let coords = [NormalizedCoordinate::from(1.0f32); 2];
+        ttf_parser::hvar::Table::parse(&data)
+            .unwrap()
+            .advance_offset(GlyphId(0), &coords)
+    };
+
+    assert_eq!(advance_offset(0), Some(100.0));
+    assert_eq!(advance_offset(1), Some(0.0));
+    // Multiplied by the number of axes, this is 0x10000.
+    assert_eq!(advance_offset(0x8000), Some(0.0));
+}
+
+#[test]
+fn variation_delta_set_length_does_not_overflow() {
+    // The sum of both counts is 0x10000, so a wrapped row length is zero and the second glyph
+    // would get the delta of the first one.
+    const WORDS: u16 = 0x7FFF;
+    const REGIONS: u16 = 0x8001;
+    const ROW: usize = WORDS as usize * 2 + (REGIONS - WORDS) as usize;
+
+    let mut item = Vec::new();
+    item.extend(be16(2)); // number of items
+    item.extend(be16(WORDS));
+    item.extend(be16(REGIONS));
+    item.extend(be16(0));
+    // Only the first index refers to an existing region.
+    item.extend(be16(1).repeat(usize::from(REGIONS) - 1));
+    for delta in [100u16, 200] {
+        item.extend(be16(delta));
+        item.extend(vec![0; ROW - 2]);
+    }
+
+    let data = hvar(&item, 1);
+    let table = ttf_parser::hvar::Table::parse(&data).unwrap();
+    let coords = [NormalizedCoordinate::from(1.0f32)];
+    assert_eq!(table.advance_offset(GlyphId(0), &coords), Some(100.0));
+    assert_eq!(table.advance_offset(GlyphId(1), &coords), Some(200.0));
+}
