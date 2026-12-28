@@ -172,8 +172,13 @@ impl From<f32> for NormalizedCoordinate {
     /// Creates a new coordinate.
     ///
     /// The provided number will be clamped to the -1.0..1.0 range.
+    /// A NaN or an infinity produces 0, which is the default value.
     #[inline]
     fn from(n: f32) -> Self {
+        if !n.is_finite() {
+            return NormalizedCoordinate(0);
+        }
+
         NormalizedCoordinate((parser::f32_bound(-1.0, n, 1.0) * 16384.0) as i16)
     }
 }
@@ -2371,6 +2376,9 @@ impl<'a> Face<'a> {
     /// in the face object itself.
     ///
     /// Since coordinates are stored on the stack, we allow only 64 of them.
+    ///
+    /// The value is clamped to the range of the axis. A NaN or an infinity selects the default
+    /// value of the axis.
     ///
     /// Returns `None` when face is not variable or doesn't have such axis.
     #[cfg(feature = "variable-fonts")]

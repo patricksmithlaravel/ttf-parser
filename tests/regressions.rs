@@ -194,3 +194,39 @@ fn fonts_in_collection_is_bounded_by_the_data() {
     assert_eq!(fonts_in_collection(&collection(2, 2)), Some(2));
     assert_eq!(fonts_in_collection(&collection(0, 0)), Some(0));
 }
+
+#[test]
+fn non_finite_variation_values_select_the_default() {
+    for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(NormalizedCoordinate::from(v).get(), 0);
+    }
+    assert_eq!(NormalizedCoordinate::from(f32::MAX).get(), 16384);
+
+    let mut fvar = Vec::new();
+    fvar.extend(be32(0x00010000));
+    fvar.extend(be16(16)); // axes offset
+    fvar.extend(be16(2)); // reserved
+    fvar.extend(be16(1)); // number of axes
+    fvar.extend(be16(20)); // axis size
+    fvar.extend(be32(0)); // number of instances, instance size
+    fvar.extend(b"wght");
+    fvar.extend(be32(100 << 16)); // min
+    fvar.extend(be32(400 << 16)); // default
+    fvar.extend(be32(900 << 16)); // max
+    fvar.extend(be32(0)); // flags, name ID
+    let font = sfnt(&[
+        (b"head", head(1000)),
+        (b"hhea", hhea(0, 0)),
+        (b"maxp", maxp(1)),
+        (b"fvar", fvar),
+    ]);
+
+    let mut face = Face::parse(&font, 0).unwrap();
+    let wght = Tag::from_bytes(b"wght");
+    for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert_eq!(face.set_variation(wght, 900.0), Some(()));
+        assert_eq!(face.variation_coordinates()[0].get(), 16384);
+        assert_eq!(face.set_variation(wght, v), Some(()));
+        assert_eq!(face.variation_coordinates()[0].get(), 0);
+    }
+}

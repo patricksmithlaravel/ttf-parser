@@ -940,10 +940,6 @@ pub fn i16_bound(min: i16, val: i16, max: i16) -> i16 {
 
 #[inline]
 pub fn f32_bound(min: f32, val: f32, max: f32) -> f32 {
-    debug_assert!(min.is_finite());
-    debug_assert!(val.is_finite());
-    debug_assert!(max.is_finite());
-
     if val > max {
         return max;
     } else if val < min {
