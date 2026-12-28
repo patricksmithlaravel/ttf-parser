@@ -138,6 +138,12 @@ impl<'a> StateTable<'a> {
         let mut s = Stream::new(data);
 
         let number_of_classes: u16 = s.read()?;
+        // `new_state` divides by this value. A valid table has at least the four predefined
+        // classes, but the only thing we depend on is that it is not zero. ~keep
+        if number_of_classes == 0 {
+            return None;
+        }
+
         // Note that in format1 subtable, offsets are not from the subtable start,
         // but from subtable start + `header_size`.
         // So there is not need to subtract the `header_size`.
