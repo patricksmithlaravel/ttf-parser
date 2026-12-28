@@ -334,9 +334,25 @@ fn minimal_glyph_outlines() {
 
     let (result, path) = outline(&Cff2::new(vec![char_string]).build());
 
-    // CFF2 has no `endchar`, and the parser never closes the last contour.
-    assert_eq!(path, "M 100 0 L 150 50 ");
+    // CFF2 has no `endchar`. The last contour is closed by the end of the charstring.
+    assert_eq!(path, "M 100 0 L 150 50 Z ");
     assert_eq!(result.unwrap(), rect(100, 0, 150, 50));
+}
+
+#[test]
+fn every_contour_is_closed_exactly_once() {
+    let mut contour = cs_int(100);
+    contour.push(operator::HORIZONTAL_MOVE_TO);
+    contour.extend_from_slice(&cs_int(50));
+    contour.extend_from_slice(&cs_int(50));
+    contour.push(operator::LINE_TO);
+
+    let (_, path) = outline(&Cff2::new(vec![contour.repeat(2)]).build());
+    assert_eq!(path, "M 100 0 L 150 50 Z M 250 50 L 300 100 Z ");
+
+    // Nothing to close.
+    let (_, path) = outline(&Cff2::new(vec![vec![]]).build());
+    assert_eq!(path, "");
 }
 
 // Regression test for https://github.com/harfbuzz/ttf-parser/issues/239. The `vstore` Top DICT
@@ -356,7 +372,7 @@ fn glyph_without_a_variation_store_outlines() {
     font.regions = None;
     let (result, path) = outline(&font.build());
 
-    assert_eq!(path, "M 100 0 L 150 50 ");
+    assert_eq!(path, "M 100 0 L 150 50 Z ");
     assert_eq!(result.unwrap(), rect(100, 0, 150, 50));
 }
 
@@ -393,7 +409,7 @@ fn blend_applies_region_deltas_to_its_operands() {
 
     let (result, path) = outline(&Cff2::new(vec![char_string]).build());
 
-    assert_eq!(path, "M 110 0 L 160 50 ");
+    assert_eq!(path, "M 110 0 L 160 50 Z ");
     assert_eq!(result.unwrap(), rect(110, 0, 160, 50));
 }
 
@@ -475,7 +491,7 @@ fn global_subroutine_chain_within_budget_outlines() {
     // The same depth without amplification is 8 invocations and must still work.
     let (result, path) = outline(&fanout_font(1, 8, false));
 
-    assert_eq!(path, "M 100 0 L 150 50 ");
+    assert_eq!(path, "M 100 0 L 150 50 Z ");
     assert_eq!(result.unwrap(), rect(100, 0, 150, 50));
 }
 
@@ -483,7 +499,7 @@ fn global_subroutine_chain_within_budget_outlines() {
 fn local_subroutine_chain_within_budget_outlines() {
     let (result, path) = outline(&fanout_font(1, 8, true));
 
-    assert_eq!(path, "M 100 0 L 150 50 ");
+    assert_eq!(path, "M 100 0 L 150 50 Z ");
     assert_eq!(result.unwrap(), rect(100, 0, 150, 50));
 }
 

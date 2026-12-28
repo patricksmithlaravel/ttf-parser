@@ -301,7 +301,12 @@ fn parse_char_string(
         width_only: false,
     };
     _parse_char_string(&mut ctx, data, 0, &mut parser)?;
-    // let _ = _parse_char_string(&mut ctx, data, 0.0, 0.0, &mut stack, 0, &mut inner_builder)?;
+
+    // CFF2 has no `endchar`, so the end of a charstring implicitly closes the last contour.
+    // `is_first_move_to` is only reset by an actual contour. ~keep
+    if !parser.is_first_move_to {
+        parser.builder.close();
+    }
 
     let bbox = parser.builder.bbox;
 
