@@ -18,7 +18,9 @@ use super::encoding::{Encoding, STANDARD_ENCODING, parse_encoding};
 use super::index::{Index, parse_index, skip_index};
 #[cfg(feature = "glyph-names")]
 use super::std_names::STANDARD_NAMES;
-use super::{Builder, CFFError, IsEven, StringId, calc_subroutine_bias, conv_subroutine_index};
+use super::{
+    Builder, CFFError, IsEven, StringId, calc_subroutine_bias, conv_subroutine_index, f32_abs,
+};
 use crate::parser::{LazyArray16, NumFrom, Stream, TryNumFrom};
 use crate::{DummyOutline, GlyphId, OutlineBuilder, Rect, RectF};
 
@@ -157,13 +159,81 @@ impl Default for Matrix {
     }
 }
 
+impl Matrix {
+    fn from_operands(operands: &[f64]) -> Option<Self> {
+        match *operands {
+            [sx, ky, kx, sy, tx, ty] => Some(Self {
+                sx: sx as f32,
+                ky: ky as f32,
+                kx: kx as f32,
+                sy: sy as f32,
+                tx: tx as f32,
+                ty: ty as f32,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Combines two matrices. `other` is applied first.
+    fn pre_concat(&self, other: &Self) -> Self {
+        Self {
+            sx: self.sx * other.sx + self.kx * other.ky,
+            ky: self.ky * other.sx + self.sy * other.ky,
+            kx: self.sx * other.kx + self.kx * other.sy,
+            sy: self.ky * other.kx + self.sy * other.sy,
+            tx: self.sx * other.tx + self.kx * other.ty + self.tx,
+            ty: self.ky * other.tx + self.sy * other.ty + self.ty,
+        }
+    }
+
+    /// Checks that this matrix converts to the em square and isn't merely a correction that
+    /// should be applied on top of a matrix that does.
+    fn is_em_scale(&self) -> bool {
+        f32_abs(self.sy) < 0.1
+    }
+
+    /// Converts a charstring to em matrix to a charstring to font units one.
+    ///
+    /// Returns `None` when there is nothing to transform.
+    fn to_font_units(self, units_per_em: u16) -> Option<Self> {
+        // A matrix stores a decimal approximation of 1/unitsPerEm. For 2048 units, 0.000488281
+        // is a common one, and using it as is moves each point by a tiny fraction of a unit.
+        // Which is enough for a bounding box, which is truncated to integers, to be off by one.
+        const TOLERANCE: f32 = 0.001;
+
+        let upem = f32::from(units_per_em);
+        let m = Self {
+            sx: self.sx * upem,
+            ky: self.ky * upem,
+            kx: self.kx * upem,
+            sy: self.sy * upem,
+            tx: self.tx * upem,
+            ty: self.ty * upem,
+        };
+
+        // A matrix that isn't invertible would collapse the outline. FreeType ignores it too.
+        let det = m.sx * m.sy - m.kx * m.ky;
+        if !det.is_finite() || det == 0.0 {
+            return None;
+        }
+
+        let is_identity = f32_abs(m.sx - 1.0) <= TOLERANCE
+            && f32_abs(m.sy - 1.0) <= TOLERANCE
+            && f32_abs(m.kx) <= TOLERANCE
+            && f32_abs(m.ky) <= TOLERANCE
+            && f32_abs(m.tx) <= TOLERANCE
+            && f32_abs(m.ty) <= TOLERANCE;
+        if is_identity { None } else { Some(m) }
+    }
+}
+
 #[derive(Default)]
 struct TopDict {
     charset_offset: Option<usize>,
     encoding_offset: Option<usize>,
     char_strings_offset: usize,
     private_dict_range: Option<Range<usize>>,
-    matrix: Matrix,
+    matrix: Option<Matrix>,
     has_ros: bool,
     fd_array_offset: Option<usize>,
     fd_select_offset: Option<usize>,
@@ -195,16 +265,8 @@ fn parse_top_dict(s: &mut Stream) -> Option<TopDict> {
             }
             top_dict_operator::FONT_MATRIX => {
                 dict_parser.parse_operands()?;
-                let operands = dict_parser.operands();
-                if operands.len() == 6 {
-                    top_dict.matrix = Matrix {
-                        sx: operands[0] as f32,
-                        ky: operands[1] as f32,
-                        kx: operands[2] as f32,
-                        sy: operands[3] as f32,
-                        tx: operands[4] as f32,
-                        ty: operands[5] as f32,
-                    };
+                if let Some(matrix) = Matrix::from_operands(dict_parser.operands()) {
+                    top_dict.matrix = Some(matrix);
                 }
             }
             top_dict_operator::ROS => {
@@ -328,6 +390,19 @@ fn parse_font_dict(data: &[u8]) -> Option<Range<usize>> {
     None
 }
 
+fn parse_font_dict_matrix(data: &[u8]) -> Option<Matrix> {
+    let mut operands_buffer = [0.0; MAX_OPERANDS_LEN];
+    let mut dict_parser = DictionaryParser::new(data, &mut operands_buffer);
+    while let Some(operator) = dict_parser.parse_next() {
+        if operator.get() == top_dict_operator::FONT_MATRIX {
+            dict_parser.parse_operands()?;
+            return Matrix::from_operands(dict_parser.operands());
+        }
+    }
+
+    None
+}
+
 /// In CID fonts, to get local subroutines we have to:
 ///   1. Find Font DICT index via FDSelect by GID.
 ///   2. Get Font DICT data from FDArray using this index.
@@ -405,17 +480,10 @@ fn parse_char_string(
         subr_calls: 0,
     };
 
-    let (upem, transform) = (metadata.units_per_em, metadata.matrix());
-    let transform = if let Some(upem) = upem {
-        ((upem, transform) != (1000, Matrix::default())).then_some((upem, transform))
-    } else {
-        None
-    };
-
     let mut inner_builder = Builder {
         builder,
         bbox: RectF::new(),
-        transform,
+        transform: metadata.glyph_transform(glyph_id),
     };
 
     let stack = ArgumentsStack {
@@ -896,7 +964,8 @@ pub struct Table<'a> {
     global_subrs: Index<'a>,
     charset: Charset<'a>,
     number_of_glyphs: NonZeroU16,
-    matrix: Matrix,
+    // `None` when the Top DICT doesn't have one.
+    matrix: Option<Matrix>,
     char_strings: Index<'a>,
     kind: FontKind<'a>,
 
@@ -1011,9 +1080,44 @@ impl<'a> Table<'a> {
     }
 
     /// Returns a font transformation matrix.
+    ///
+    /// This is the matrix from the Top DICT, or the default one when the font doesn't set it.
     #[inline]
     pub fn matrix(&self) -> Matrix {
-        self.matrix
+        self.matrix.unwrap_or_default()
+    }
+
+    /// Returns a transform from charstring coordinates to font units.
+    ///
+    /// A font without a matrix must not be scaled. While the default matrix is 0.001, in
+    /// OpenType `head.unitsPerEm` defines the charstring units, `hmtx` uses the same ones, and
+    /// fonts that aren't 1000 units per em and don't bother to set a matrix are common.
+    fn glyph_transform(&self, glyph_id: GlyphId) -> Option<Matrix> {
+        let units_per_em = self.units_per_em?;
+
+        let matrix = match self.kind {
+            FontKind::SID(_) => self.matrix,
+            FontKind::CID(ref cid) => {
+                let font_dict_matrix = cid
+                    .fd_select
+                    .font_dict_index(glyph_id)
+                    .and_then(|index| cid.fd_array.get(u32::from(index)))
+                    .and_then(parse_font_dict_matrix);
+
+                // In CID fonts, a Font DICT matrix is followed by the Top DICT one. Usually, only
+                // one of them scales to the em square and the other one is an identity matrix
+                // or isn't set. Should both of them do so, the scale must not be applied twice.
+                match (self.matrix, font_dict_matrix) {
+                    (Some(top), Some(font)) if top.is_em_scale() && font.is_em_scale() => {
+                        Some(font)
+                    }
+                    (Some(top), Some(font)) => Some(top.pre_concat(&font)),
+                    (top, font) => font.or(top),
+                }
+            }
+        };
+
+        matrix?.to_font_units(units_per_em)
     }
 
     /// Outlines a glyph.

@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 use ttf_parser::gpos::{Device, PairAdjustment, PositioningSubtable, SingleAdjustment};
 use ttf_parser::opentype_layout::LookupSubtable;
 use ttf_parser::{
-    Face, GlyphId, LazyArray16, LazyArray32, NormalizedCoordinate, Tag, fonts_in_collection,
+    Face, GlyphId, LazyArray16, LazyArray32, NormalizedCoordinate, OutlineBuilder, Tag,
+    fonts_in_collection,
 };
 
 fn be16(v: u16) -> [u8; 2] {
@@ -480,4 +481,190 @@ fn gpos_pair_set_device_offsets_are_from_the_pair_set() {
     };
     assert_eq!(indices(first.x_advance_device), (3, 4));
     assert_eq!(indices(second.x_placement_device), (5, 6));
+}
+
+/// Records an outline as SVG path-like commands.
+#[derive(Default)]
+struct Path(Vec<String>);
+
+impl OutlineBuilder for Path {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.0.push(format!("M {x} {y}"));
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.0.push(format!("L {x} {y}"));
+    }
+
+    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        self.0.push(format!("Q {x1} {y1} {x} {y}"));
+    }
+
+    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        self.0.push(format!("C {x1} {y1} {x2} {y2} {x} {y}"));
+    }
+
+    fn close(&mut self) {
+        self.0.push("Z".into());
+    }
+}
+
+/// Builds a CFF INDEX.
+fn cff_index(items: &[Vec<u8>]) -> Vec<u8> {
+    let mut d = be16(items.len() as u16).to_vec();
+    if items.is_empty() {
+        return d;
+    }
+    d.push(4); // offset size
+    let mut offset = 1;
+    d.extend(be32(offset));
+    for item in items {
+        offset += item.len() as u32;
+        d.extend(be32(offset));
+    }
+    d.extend(items.concat());
+    d
+}
+
+/// Encodes an integer DICT operand in five bytes.
+fn dict_int(n: usize) -> Vec<u8> {
+    let mut d = vec![29];
+    d.extend(be32(n as u32));
+    d
+}
+
+/// Encodes a FontMatrix operator with its operands.
+fn dict_matrix(matrix: [&str; 6]) -> Vec<u8> {
+    let mut d = Vec::new();
+    for number in matrix {
+        let mut nibbles: Vec<u8> = number
+            .chars()
+            .map(|c| if c == '.' { 0xA } else { c as u8 - b'0' })
+            .collect();
+        nibbles.push(0xF);
+        if nibbles.len() % 2 != 0 {
+            nibbles.push(0xF);
+        }
+        d.push(30);
+        d.extend(nibbles.chunks(2).map(|n| n[0] << 4 | n[1]));
+    }
+    d.extend([12, 7]);
+    d
+}
+
+/// Outlines a glyph of a CFF font: `100 200 rmoveto 50 0 rlineto endchar`.
+///
+/// Produces a CID font when `font_dict_matrix` is set. The inner value is the matrix.
+fn outline_cff(
+    units_per_em: u16,
+    top_dict_matrix: Option<[&str; 6]>,
+    font_dict_matrix: Option<Option<[&str; 6]>>,
+) -> Vec<String> {
+    let char_strings = cff_index(&[vec![239, 247, 92, 21, 189, 139, 5, 14]]);
+    let font_dicts = cff_index(&[font_dict_matrix
+        .flatten()
+        .map(dict_matrix)
+        .unwrap_or_default()]);
+
+    let build = |offsets: [usize; 4]| {
+        let mut top_dict = Vec::new();
+        if font_dict_matrix.is_some() {
+            top_dict.extend([139, 139, 139, 12, 30]); // ROS
+        }
+        if let Some(matrix) = top_dict_matrix {
+            top_dict.extend(dict_matrix(matrix));
+        }
+        top_dict.extend(dict_int(offsets[0]));
+        top_dict.push(17); // CharStrings
+        if font_dict_matrix.is_some() {
+            top_dict.extend(dict_int(offsets[1]));
+            top_dict.extend([12, 36]); // FDArray
+            top_dict.extend(dict_int(offsets[2]));
+            top_dict.extend([12, 37]); // FDSelect
+            top_dict.extend(dict_int(offsets[3]));
+            top_dict.push(15); // charset
+        }
+
+        let mut d = vec![1, 0, 4, 0]; // header
+        d.extend(cff_index(&[])); // names
+        d.extend(cff_index(&[top_dict]));
+        d.extend(cff_index(&[])); // strings
+        d.extend(cff_index(&[])); // global subroutines
+
+        let mut offsets = [0; 4];
+        let parts = [&char_strings, &font_dicts, &vec![0, 0], &vec![0]];
+        for (offset, part) in offsets.iter_mut().zip(parts) {
+            *offset = d.len();
+            d.extend(part);
+        }
+        (d, offsets)
+    };
+    let (_, offsets) = build([0; 4]);
+    let (cff, _) = build(offsets);
+
+    let mut font = sfnt(&[
+        (b"CFF ", cff),
+        (b"head", head(units_per_em)),
+        (b"hhea", hhea(0, 0)),
+        (b"maxp", maxp(1)),
+    ]);
+    font[0..4].copy_from_slice(b"OTTO");
+    let face = Face::parse(&font, 0).unwrap();
+    let mut path = Path::default();
+    face.outline_glyph(GlyphId(0), &mut path).unwrap();
+    path.0
+}
+
+const EM_1000: [&str; 6] = ["0.001", "0", "0", "0.001", "0", "0"];
+const IDENTITY: [&str; 6] = ["1", "0", "0", "1", "0", "0"];
+
+#[test]
+fn cff_font_matrix_is_an_affine_transform() {
+    // The second element used to be multiplied by the already transformed X coordinate.
+    let matrix = ["0.001", "0.0005", "0", "0.001", "0", "0"];
+    let path = outline_cff(1000, Some(matrix), None);
+    assert_eq!(path, ["M 100 250", "L 150 275", "Z"]);
+
+    let matrix = ["0.0005", "0", "0", "0.0005", "0", "0"];
+    let path = outline_cff(1000, Some(matrix), None);
+    assert_eq!(path, ["M 50 100", "L 75 100", "Z"]);
+}
+
+#[test]
+fn cff_outline_in_font_units_is_not_transformed() {
+    let expected = ["M 100 200", "L 150 200", "Z"];
+
+    // No matrix. `head` and `hmtx` define the units and the default matrix must be ignored.
+    assert_eq!(outline_cff(1000, None, None), expected);
+    assert_eq!(outline_cff(2048, None, None), expected);
+
+    // Decimal approximations of 1/unitsPerEm.
+    assert_eq!(outline_cff(1000, Some(EM_1000), None), expected);
+    for approximation in ["0.000488281", "0.00048828", "0.00048828125"] {
+        let matrix = [approximation, "0", "0", approximation, "0", "0"];
+        assert_eq!(outline_cff(2048, Some(matrix), None), expected);
+    }
+
+    // Not invertible.
+    assert_eq!(outline_cff(1000, Some(["0"; 6]), None), expected);
+}
+
+#[test]
+fn cff_cid_font_dict_matrix() {
+    let expected = ["M 100 200", "L 150 200", "Z"];
+
+    // All of these are used by real fonts and mean the same.
+    assert_eq!(outline_cff(1000, None, Some(None)), expected);
+    assert_eq!(outline_cff(2048, None, Some(None)), expected);
+    assert_eq!(outline_cff(1000, None, Some(Some(EM_1000))), expected);
+    assert_eq!(outline_cff(1000, Some(EM_1000), Some(None)), expected);
+    assert_eq!(outline_cff(1000, Some(EM_1000), Some(Some(IDENTITY))), expected);
+    assert_eq!(outline_cff(1000, Some(IDENTITY), Some(Some(EM_1000))), expected);
+    assert_eq!(outline_cff(1000, Some(EM_1000), Some(Some(EM_1000))), expected);
+
+    let half = ["0.5", "0", "0", "0.5", "0", "0"];
+    assert_eq!(
+        outline_cff(1000, Some(EM_1000), Some(Some(half))),
+        ["M 50 100", "L 75 100", "Z"]
+    );
 }

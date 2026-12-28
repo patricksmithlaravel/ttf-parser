@@ -49,7 +49,8 @@ pub enum CFFError {
 pub(crate) struct Builder<'a> {
     builder: &'a mut dyn OutlineBuilder,
     bbox: RectF,
-    transform: Option<(u16, cff1::Matrix)>,
+    /// Transforms charstring coordinates to font units. `None` when they already are.
+    transform: Option<cff1::Matrix>,
 }
 
 impl<'a> Builder<'a> {
@@ -85,17 +86,13 @@ impl<'a> Builder<'a> {
 
     #[inline]
     fn transform(&self, x: f32, y: f32) -> (f32, f32) {
-        let (units_per_em, matrix) = if let Some(transform) = self.transform {
-            transform
-        } else {
-            return (x, y);
-        };
-        let (mut tx, mut ty) = (x, y);
-        tx = tx * matrix.sx + ty * matrix.kx + matrix.tx;
-        ty = tx * matrix.ky + ty * matrix.sy + matrix.ty;
-        tx *= units_per_em as f32;
-        ty *= units_per_em as f32;
-        (tx, ty)
+        match self.transform {
+            Some(ref m) => (
+                x * m.sx + y * m.kx + m.tx,
+                x * m.ky + y * m.sy + m.ty,
+            ),
+            None => (x, y),
+        }
     }
 }
 
