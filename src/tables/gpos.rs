@@ -94,8 +94,11 @@ impl<'a> Device<'a> {
             1..=3 => {
                 let start_size = first;
                 let end_size = second;
-                let count = (1 + (end_size - start_size)) >> (4 - format);
-                let delta_values = s.read_array16(count)?;
+                // One 2, 4 or 8 bit delta per size, packed into words. The last word can be
+                // incomplete, so the number of words must be rounded up. ~keep
+                let sizes = u32::from(end_size.checked_sub(start_size)?) + 1;
+                let count = sizes.div_ceil(1 << (4 - format));
+                let delta_values = s.read_array16(u16::try_from(count).ok()?)?;
                 Some(Self::Hinting(HintingDevice {
                     start_size,
                     end_size,

@@ -6,6 +6,8 @@
 use std::num::NonZeroU16;
 use std::time::{Duration, Instant};
 
+use ttf_parser::gpos::{Device, PositioningSubtable, SingleAdjustment};
+use ttf_parser::opentype_layout::LookupSubtable;
 use ttf_parser::{
     Face, GlyphId, LazyArray16, LazyArray32, NormalizedCoordinate, Tag, fonts_in_collection,
 };
@@ -393,4 +395,58 @@ fn variation_delta_set_length_does_not_overflow() {
     let coords = [NormalizedCoordinate::from(1.0f32)];
     assert_eq!(table.advance_offset(GlyphId(0), &coords), Some(100.0));
     assert_eq!(table.advance_offset(GlyphId(1), &coords), Some(200.0));
+}
+
+/// Parses a device table through a single adjustment subtable and calls `f` with it.
+fn with_device<T>(device: &[u8], f: impl FnOnce(Option<Device>) -> T) -> T {
+    let mut d = Vec::new();
+    d.extend(be16(1)); // format
+    d.extend(be16(8)); // coverage offset
+    d.extend(be16(0x0010)); // value format: X placement device
+    d.extend(be16(12)); // device offset
+    d.extend([0, 1, 0, 0]); // coverage: format 1, no glyphs
+    d.extend(device);
+    match PositioningSubtable::parse(&d, 1).unwrap() {
+        PositioningSubtable::Single(SingleAdjustment::Format1 { value, .. }) => {
+            f(value.x_placement_device)
+        }
+        _ => panic!("unexpected subtable"),
+    }
+}
+
+#[test]
+fn gpos_device_reads_the_last_incomplete_word() {
+    // Sizes 12..=14 with 2-bit deltas: 1, -2, -1.
+    let device = [0, 12, 0, 14, 0, 1, 0b01_10_11_00, 0];
+    with_device(&device, |device| match device {
+        Some(Device::Hinting(d)) => {
+            let delta = |ppem| d.x_delta(ppem, Some((ppem, ppem)));
+            assert_eq!(delta(11), None);
+            assert_eq!(delta(12), Some(1));
+            assert_eq!(delta(13), Some(-2));
+            assert_eq!(delta(14), Some(-1));
+            assert_eq!(delta(15), None);
+        }
+        _ => panic!("expected a hinting device"),
+    });
+}
+
+#[test]
+fn gpos_device_size_range_does_not_overflow() {
+    // The end is before the start.
+    with_device(&[0, 5, 0, 3, 0, 1, 0, 0], |device| {
+        assert!(device.is_none())
+    });
+
+    // The whole range has 65536 sizes, which is one more than fits into u16.
+    for format in 1..=3 {
+        let mut device = vec![0, 0, 0xFF, 0xFF, 0, format];
+        device.extend(vec![0xFF; 0x10000 / 8 << format]);
+        with_device(&device, |device| match device {
+            Some(Device::Hinting(d)) => {
+                assert_eq!(d.x_delta(0xFFFF, Some((0xFFFF, 0))), Some(-1))
+            }
+            _ => panic!("expected a hinting device"),
+        });
+    }
 }
