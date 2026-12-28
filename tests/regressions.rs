@@ -778,3 +778,219 @@ fn cff2_private_dicts_are_parsed_in_linear_time() {
     data.extend(vec![139; PRIVATE_DICT_LEN]);
     bounded(|| assert!(ttf_parser::cff2::Table::parse(&data).is_some()));
 }
+
+/// A simple glyph with a single contour of `n` points, all at (0, 0). Takes `n / 128` bytes.
+fn simple_glyph(n: u16) -> Vec<u8> {
+    let mut d = be16(1).to_vec(); // number of contours
+    d.extend([0; 8]); // bbox
+    d.extend(be16(n - 1)); // the last point of the contour
+    d.extend(be16(0)); // instructions length
+    for run in vec![0; usize::from(n)].chunks(256) {
+        // On curve, repeated, same X, same Y.
+        d.extend([0x01 | 0x08 | 0x10 | 0x20, (run.len() - 1) as u8]);
+    }
+    d.resize(d.len().next_multiple_of(4), 0);
+    d
+}
+
+/// A composite glyph with `n` copies of `child`.
+fn composite_glyph(child: u16, n: usize) -> Vec<u8> {
+    let mut d = (-1i16).to_be_bytes().to_vec();
+    d.extend([0; 8]); // bbox
+    for i in 0..n {
+        let more_components = if i + 1 < n { 0x20 } else { 0 };
+        d.extend(be16(0x02 | more_components)); // arguments are XY values
+        d.extend(be16(child));
+        d.extend([0, 0]); // X, Y
+    }
+    d.resize(d.len().next_multiple_of(4), 0);
+    d
+}
+
+/// Calls `f` with a `glyf` table that has the specified glyphs.
+fn with_glyf<T>(glyphs: &[Vec<u8>], f: impl FnOnce(ttf_parser::glyf::Table) -> T) -> T {
+    let mut loca = be32(0).to_vec();
+    let mut end = 0;
+    for glyph in glyphs {
+        end += glyph.len() as u32;
+        loca.extend(be32(end));
+    }
+    let glyf = glyphs.concat();
+    let format = ttf_parser::head::IndexToLocationFormat::Long;
+    let loca = ttf_parser::loca::Table::parse(nz(glyphs.len() as u16), format, &loca).unwrap();
+    f(ttf_parser::glyf::Table::parse(loca, &glyf).unwrap())
+}
+
+/// A `gvar` table with one axis and variation data for the glyph 0.
+fn gvar(number_of_glyphs: u16, variation_data: &[u8]) -> Vec<u8> {
+    let header_len = 20 + 4 * (u32::from(number_of_glyphs) + 1);
+    let mut d = Vec::new();
+    d.extend(be32(0x00010000));
+    d.extend(be16(1)); // number of axes
+    d.extend(be16(0)); // number of shared tuples
+    d.extend(be32(header_len)); // shared tuples offset
+    d.extend(be16(number_of_glyphs));
+    d.extend(be16(1)); // long offsets
+    d.extend(be32(header_len)); // glyph variation data offset
+    d.extend(be32(0));
+    d.extend(be32(variation_data.len() as u32).repeat(usize::from(number_of_glyphs)));
+    d.extend(variation_data);
+    d
+}
+
+/// Glyph variation data. Each tuple is applied in full at 1.0 and has its own point numbers.
+fn variation_data(tuples: &[Vec<u8>]) -> Vec<u8> {
+    let mut d = be16(tuples.len() as u16).to_vec();
+    d.extend(be16(4 + 6 * tuples.len() as u16)); // data offset
+    for tuple in tuples {
+        d.extend(be16(tuple.len() as u16));
+        d.extend(be16(0x8000 | 0x2000)); // embedded peak, private points
+        d.extend(be16(0x4000)); // peak
+    }
+    d.extend(tuples.concat());
+    d
+}
+
+#[test]
+fn gvar_inferring_deltas_takes_linear_time() {
+    const POINTS: u16 = 60_000;
+    // Only the last but one point has a delta. All the others have to look for it.
+    let mut tuple = vec![1, 0x80]; // one point number, a run of one word
+    tuple.extend(be16(POINTS - 2));
+    tuple.extend([0, 1, 0, 1]); // a run of one byte for X and Y each
+    let gvar = gvar(1, &variation_data(&vec![tuple; 32]));
+    let gvar = ttf_parser::gvar::Table::parse(&gvar).unwrap();
+
+    with_glyf(&[simple_glyph(POINTS)], |glyf| {
+        let coords = [NormalizedCoordinate::from(1.0f32)];
+        let mut count = Count::default();
+        let bbox = bounded(|| gvar.outline(glyf, &coords, GlyphId(0), &mut count));
+        // Each of 32 tuples moves the whole contour by one.
+        assert_eq!(bbox.map(|r| (r.x_min, r.y_max)), Some((32, 32)));
+        assert_eq!(count.0, u64::from(POINTS) + 2);
+    });
+}
+
+#[test]
+fn gvar_inferred_deltas() {
+    // Two contours: points 0..=4 and 5..=7. X is 10 * n, Y is always 0.
+    let mut glyph = be16(2).to_vec();
+    glyph.extend([0; 8]);
+    glyph.extend(be16(4));
+    glyph.extend(be16(7));
+    glyph.extend(be16(0));
+    glyph.extend([0x01 | 0x02 | 0x10 | 0x20; 8]); // on curve, X is a positive byte
+    glyph.extend([0, 10, 10, 10, 10, 10, 10, 10]);
+    assert_eq!(glyph.len(), 32);
+
+    let outline = |points: &[u8], x_deltas: &[i8]| {
+        let n = points.len() as u8;
+        let mut tuple = vec![n];
+        if n != 0 {
+            tuple.push(n - 1);
+            let mut prev = 0;
+            for p in points {
+                tuple.push(p - prev);
+                prev = *p;
+            }
+            tuple.push(n - 1);
+            tuple.extend(x_deltas.iter().map(|d| *d as u8));
+            tuple.push(0x80 | (n - 1)); // no Y deltas
+        }
+        let gvar = gvar(1, &variation_data(&[tuple]));
+        let gvar = ttf_parser::gvar::Table::parse(&gvar).unwrap();
+        with_glyf(std::slice::from_ref(&glyph), |glyf| {
+            let coords = [NormalizedCoordinate::from(1.0f32)];
+            let mut path = Path::default();
+            gvar.outline(glyf, &coords, GlyphId(0), &mut path).unwrap();
+            // X of each point, without the implicit line to the start of a contour.
+            let x = |c: &String| c.split(' ').nth(1).map(|x| x.parse::<f32>().unwrap());
+            let x: Vec<f32> = path.0.iter().filter_map(x).collect();
+            [&x[0..5], &x[6..9]].concat()
+        })
+    };
+
+    // Interpolated between points 1 and 3, and clamped to the closest one outside of them.
+    // The second contour has no deltas.
+    assert_eq!(
+        outline(&[1, 3], &[10, 20]),
+        [10.0, 20.0, 35.0, 50.0, 60.0, 50.0, 60.0, 70.0]
+    );
+    // The first and the last points of a contour.
+    assert_eq!(
+        outline(&[0, 4], &[0, 40]),
+        [0.0, 20.0, 40.0, 60.0, 80.0, 50.0, 60.0, 70.0]
+    );
+    // A single point moves its whole contour. Each contour is on its own.
+    assert_eq!(
+        outline(&[2, 7], &[5, -5]),
+        [5.0, 15.0, 25.0, 35.0, 45.0, 45.0, 55.0, 65.0]
+    );
+    assert_eq!(
+        outline(&[0, 5], &[10, 20]),
+        [10.0, 20.0, 30.0, 40.0, 50.0, 70.0, 80.0, 90.0]
+    );
+    // No points with deltas are left after the first point of a contour.
+    assert_eq!(
+        outline(&[0], &[10]),
+        [10.0, 20.0, 30.0, 40.0, 50.0, 50.0, 60.0, 70.0]
+    );
+    // Adjacent points.
+    assert_eq!(
+        outline(&[1, 2, 3, 5, 6], &[1, 2, 3, 4, 5]),
+        [1.0, 11.0, 22.0, 33.0, 43.0, 54.0, 65.0, 75.0]
+    );
+}
+
+#[test]
+fn glyph_points_are_bounded() {
+    // 27000 copies of a glyph with 65535 points, in about a kilobyte.
+    let glyphs = [
+        simple_glyph(65535),
+        composite_glyph(0, 30),
+        composite_glyph(1, 30),
+        composite_glyph(2, 30),
+    ];
+    // Components that refer to missing glyphs. Never visited, but have to be parsed.
+    let missing = [
+        composite_glyph(100, 10_000),
+        composite_glyph(0, 1000),
+        composite_glyph(1, 90),
+    ];
+    // Does nothing, but selects the variable code path.
+    let gvar = gvar(4, &variation_data(&[vec![0]]));
+    let gvar = ttf_parser::gvar::Table::parse(&gvar).unwrap();
+    let coords = [NormalizedCoordinate::from(1.0f32)];
+
+    for (glyphs, id) in [(&glyphs[..], GlyphId(3)), (&missing[..], GlyphId(2))] {
+        with_glyf(glyphs, |glyf| {
+            let mut count = Count::default();
+            assert!(bounded(|| glyf.outline(id, &mut count)).is_none());
+            assert!(count.0 < 4_100_000);
+
+            let mut count = Count::default();
+            assert!(bounded(|| gvar.outline(glyf, &coords, id, &mut count)).is_none());
+            assert!(count.0 < 4_100_000);
+        });
+    }
+}
+
+#[test]
+fn gvar_variation_data_is_bounded() {
+    // A glyph without points, but with a megabyte of variation data, repeated 90000 times.
+    let mut no_points = be16(1).to_vec();
+    no_points.extend([0; 14]);
+    let mut tuple = vec![0xFF, 0xFF]; // 32767 point numbers
+    for run in vec![0; 32767].chunks(128) {
+        tuple.push((run.len() - 1) as u8);
+        tuple.extend(run);
+    }
+    let gvar = gvar(3, &variation_data(&vec![tuple; 32]));
+    let gvar = ttf_parser::gvar::Table::parse(&gvar).unwrap();
+    let glyphs = [no_points, composite_glyph(0, 300), composite_glyph(1, 300)];
+
+    with_glyf(&glyphs, |glyf| {
+        let coords = [NormalizedCoordinate::from(1.0f32)];
+        bounded(|| gvar.outline(glyf, &coords, GlyphId(2), &mut Count::default()));
+    });
+}
