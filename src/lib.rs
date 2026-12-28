@@ -2472,7 +2472,10 @@ impl core::fmt::Debug for Face<'_> {
 
 /// Returns the number of fonts stored in a TrueType font collection.
 ///
-/// Returns `None` if a provided data is not a TrueType font collection.
+/// Returns `None` if a provided data is not a TrueType font collection or when the data is too
+/// short to hold an offset for each of the declared fonts. [`Face::parse`] rejects every index
+/// of such a collection. Therefore the returned number is never larger than `data.len() / 4`
+/// and it is fine to loop over all fonts.
 #[inline]
 pub fn fonts_in_collection(data: &[u8]) -> Option<u32> {
     let mut s = Stream::new(data);
@@ -2481,5 +2484,7 @@ pub fn fonts_in_collection(data: &[u8]) -> Option<u32> {
     }
 
     s.skip::<u32>(); // version
-    s.read::<u32>()
+    let number_of_fonts = s.read::<u32>()?;
+    s.read_array32::<Offset32>(number_of_fonts)?;
+    Some(number_of_fonts)
 }

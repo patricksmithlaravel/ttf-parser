@@ -178,3 +178,19 @@ fn face_height_saturates() {
     assert_eq!(height(i16::MAX, -1), (i16::MAX, Some(i16::MAX)));
     assert_eq!(height(i16::MIN, 1), (i16::MIN, Some(i16::MIN)));
 }
+
+#[test]
+fn fonts_in_collection_is_bounded_by_the_data() {
+    let collection = |count: u32, offsets: usize| {
+        let mut d = b"ttcf\x00\x01\x00\x00".to_vec();
+        d.extend(be32(count));
+        d.extend(vec![0; offsets * 4]);
+        d
+    };
+
+    // `for i in 0..n` is what callers do with this number.
+    assert_eq!(fonts_in_collection(&collection(u32::MAX, 0)), None);
+    assert_eq!(fonts_in_collection(&collection(3, 2)), None);
+    assert_eq!(fonts_in_collection(&collection(2, 2)), Some(2));
+    assert_eq!(fonts_in_collection(&collection(0, 0)), Some(0));
+}

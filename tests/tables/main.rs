@@ -143,7 +143,8 @@ fn font_collection_num_fonts_overflow_1() {
         UInt32(u32::MAX),               // numFonts
     ]);
 
-    assert_eq!(fonts_in_collection(&data), Some(u32::MAX));
+    // There is no space for that many offsets.
+    assert_eq!(fonts_in_collection(&data), None);
 }
 
 #[test]
