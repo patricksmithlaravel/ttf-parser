@@ -230,3 +230,34 @@ fn non_finite_variation_values_select_the_default() {
         assert_eq!(face.variation_coordinates()[0].get(), 0);
     }
 }
+
+#[test]
+fn cmap_format4_maps_glyph_ids_above_i16() {
+    let subtable = |glyph: u16, delta: u16| {
+        let mut d = Vec::new();
+        for v in [4, 34, 0, 4, 4, 1, 0] {
+            d.extend(be16(v)); // format, length, language, 2 segments
+        }
+        d.extend([0xE1, 0x23, 0xFF, 0xFF]); // end codes
+        d.extend(be16(0)); // reserved
+        d.extend([0xE1, 0x23, 0xFF, 0xFF]); // start codes
+        d.extend(be16(delta));
+        d.extend(be16(1));
+        d.extend(be16(4)); // the glyph is stored right after the range offsets
+        d.extend(be16(0));
+        d.extend(be16(glyph));
+        d
+    };
+
+    let glyph_index = |glyph, delta| {
+        let data = subtable(glyph, delta);
+        ttf_parser::cmap::Subtable4::parse(&data)
+            .unwrap()
+            .glyph_index(0xE123)
+    };
+
+    assert_eq!(glyph_index(0x8001, 0), Some(GlyphId(0x8001)));
+    assert_eq!(glyph_index(0x7FFF, 1), Some(GlyphId(0x8000)));
+    assert_eq!(glyph_index(5, 0xFFFE), Some(GlyphId(3))); // delta is -2
+    assert_eq!(glyph_index(0, 7), None); // a missing glyph
+}

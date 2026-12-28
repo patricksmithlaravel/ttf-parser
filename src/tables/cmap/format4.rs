@@ -89,8 +89,9 @@ impl<'a> Subtable4<'a> {
                         return None;
                     }
 
-                    let glyph_id = (glyph_array_value as i16).wrapping_add(id_delta);
-                    return u16::try_from(glyph_id).ok().map(GlyphId);
+                    // 'The idDelta arithmetic is modulo 65536.' So a glyph ID above 0x7FFF is
+                    // a valid result and not a negative number. ~keep
+                    return Some(GlyphId(glyph_array_value.wrapping_add(id_delta as u16)));
                 }
             } else {
                 start = index + 1;
