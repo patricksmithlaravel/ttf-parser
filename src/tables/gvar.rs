@@ -1642,7 +1642,7 @@ impl<'a> Table<'a> {
         })
     }
 
-    #[inline]
+    #[inline(never)]
     fn parse_variation_data(
         &self,
         glyph_id: GlyphId,
@@ -1760,6 +1760,40 @@ impl core::fmt::Debug for Table<'_> {
     }
 }
 
+// Isn't recursive. Must not be inlined, because then the frame of `outline_var_impl`, which is
+// multiplied by the depth of a composite glyph, would become larger. ~keep
+#[inline(never)]
+fn outline_simple_glyph(
+    data: &[u8],
+    number_of_contours: NonZeroU16,
+    gvar_table: &Table,
+    glyph_id: GlyphId,
+    coordinates: &[NormalizedCoordinate],
+    budget: &mut glyf::Budget,
+    builder: &mut glyf::Builder,
+) -> Option<()> {
+    let mut tuples = VariationTuples::default();
+
+    let mut glyph_points = glyf::parse_simple_outline(data, number_of_contours)?;
+    let points_len = glyph_points.points_left;
+    gvar_table.parse_variation_data(glyph_id, coordinates, points_len, &mut tuples, budget)?;
+    budget.spend(u32::from(points_len).saturating_mul(1 + u32::from(tuples.len())))?;
+
+    let mut is_first_point = true;
+    loop {
+        let contour = is_first_point.then(|| glyph_points.clone());
+        let Some(point) = glyph_points.next() else {
+            break;
+        };
+        is_first_point = point.last_point;
+
+        let p = tuples.apply(contour.as_ref(), &glyph_points, point);
+        builder.push_point(p.x, p.y, point.on_curve_point, point.last_point);
+    }
+
+    Some(())
+}
+
 #[allow(clippy::comparison_chain)]
 fn outline_var_impl(
     glyf_table: glyf::Table,
@@ -1787,32 +1821,19 @@ fn outline_var_impl(
     // Instead, we have to manually calculate outline's bbox.
     s.advance(8);
 
-    // TODO: This is the most expensive part. Find a way to allocate it only once.
-    // `VariationTuples` is a very large struct, so allocate it once.
-    let mut tuples = VariationTuples::default();
-
     if number_of_contours > 0 {
         // Simple glyph.
 
         let number_of_contours = NonZeroU16::new(number_of_contours as u16)?;
-        let mut glyph_points = glyf::parse_simple_outline(s.tail()?, number_of_contours)?;
-        let points_len = glyph_points.points_left;
-        gvar_table.parse_variation_data(glyph_id, coordinates, points_len, &mut tuples, budget)?;
-        budget.spend(u32::from(points_len).saturating_mul(1 + u32::from(tuples.len())))?;
-
-        let mut is_first_point = true;
-        loop {
-            let contour = is_first_point.then(|| glyph_points.clone());
-            let Some(point) = glyph_points.next() else {
-                break;
-            };
-            is_first_point = point.last_point;
-
-            let p = tuples.apply(contour.as_ref(), &glyph_points, point);
-            builder.push_point(p.x, p.y, point.on_curve_point, point.last_point);
-        }
-
-        Some(())
+        outline_simple_glyph(
+            s.tail()?,
+            number_of_contours,
+            gvar_table,
+            glyph_id,
+            coordinates,
+            budget,
+            builder,
+        )
     } else if number_of_contours < 0 {
         // Composite glyph.
 
@@ -1825,6 +1846,9 @@ fn outline_var_impl(
         // https://docs.microsoft.com/en-us/typography/opentype/spec/gvar#point-numbers-and-processing-for-composite-glyphs
 
         let components = glyf::CompositeGlyphIter::new(s.tail()?);
+        // TODO: This is the most expensive part. Find a way to allocate it only once.
+        // `VariationTuples` is a very large struct, so allocate it once.
+        let mut tuples = VariationTuples::default();
         let components_count = u16::try_from(components.clone().count()).ok()?;
         gvar_table.parse_variation_data(
             glyph_id,
