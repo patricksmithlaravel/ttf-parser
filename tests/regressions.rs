@@ -6,7 +6,7 @@
 use std::num::NonZeroU16;
 use std::time::{Duration, Instant};
 
-use ttf_parser::gpos::{Device, PositioningSubtable, SingleAdjustment};
+use ttf_parser::gpos::{Device, PairAdjustment, PositioningSubtable, SingleAdjustment};
 use ttf_parser::opentype_layout::LookupSubtable;
 use ttf_parser::{
     Face, GlyphId, LazyArray16, LazyArray32, NormalizedCoordinate, Tag, fonts_in_collection,
@@ -449,4 +449,35 @@ fn gpos_device_size_range_does_not_overflow() {
             _ => panic!("expected a hinting device"),
         });
     }
+}
+
+#[test]
+fn gpos_pair_set_device_offsets_are_from_the_pair_set() {
+    let mut d = Vec::new();
+    d.extend(be16(1)); // format
+    d.extend(be16(12)); // coverage offset
+    d.extend(be16(0x0040)); // first value format: X advance device
+    d.extend(be16(0x0010)); // second value format: X placement device
+    d.extend(be16(1)); // number of pair sets
+    d.extend(be16(18)); // pair set offset
+    d.extend([0, 1, 0, 1, 0, 1]); // coverage: format 1, glyph 1
+    // The pair set. Offsets 8 and 14 are from here.
+    d.extend(be16(1)); // number of pairs
+    d.extend(be16(2)); // second glyph
+    d.extend(be16(8)); // first device
+    d.extend(be16(14)); // second device
+    d.extend([0, 3, 0, 4, 0x80, 0]); // variation device: indices 3 and 4
+    d.extend([0, 5, 0, 6, 0x80, 0]); // variation device: indices 5 and 6
+
+    let sets = match PositioningSubtable::parse(&d, 2).unwrap() {
+        PositioningSubtable::Pair(PairAdjustment::Format1 { sets, .. }) => sets,
+        _ => panic!("unexpected subtable"),
+    };
+    let (first, second) = sets.get(0).unwrap().get(GlyphId(2)).unwrap();
+    let indices = |device| match device {
+        Some(Device::Variation(d)) => (d.outer_index, d.inner_index),
+        _ => panic!("expected a variation device"),
+    };
+    assert_eq!(indices(first.x_advance_device), (3, 4));
+    assert_eq!(indices(second.x_placement_device), (5, 6));
 }
