@@ -1,13 +1,13 @@
 [package]
 name = "ttf-parser-capi"
-version = "0.25.1"
+version = "0.25.2"
 authors = [
   "Caleb Maclennan <caleb@alerque.com>",
   "Laurenz Stampfl <laurenz.stampfl@gmail.com>",
   "Yevhenii Reizner <razrfalcon@gmail.com>",
   "خالد حسني (Khaled Hosny) <khaled@aliftype.com>",
 ]
-license = "MIT"
+license = "MIT OR Apache-2.0"
 edition = "2024"
 rust-version = "1.88.0"
 

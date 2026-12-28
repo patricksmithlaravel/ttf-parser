@@ -30,7 +30,7 @@ To build and used it uninstalled
 ```sh
 cargo cbuild -v --library-type staticlib
 export PKG_CONFIG_PATH=<the path cbuild shows at the end>
-gcc test.c -g -o test `pkg-config --libs --cflags tffparser`
+gcc test.c -g -o test `pkg-config --libs --cflags ttfparser`
 ./test
 ```
 
@@ -48,12 +48,26 @@ sudo cp -a /tmp/ttf-parser/* /
 - The library doesn't use `unsafe` (except the bindings itself).
 - All data access is bound checked.
 - No heap allocations, so crash due to OOM is not possible.
-- Technically, should use less than 64KiB of stack in worst case scenario.
-- All methods are thread-safe.
-- All recursive methods have a depth limit.
+- 200KiB of stack is enough, including a debug build.
+  See [the main README](../README.md#safety) for measured values.
+- All methods are thread-safe, with a single exception: `ttfp_set_variation` modifies the face,
+  so no other thread may be using the same face at that time.
+- All recursive methods have a depth limit and the total work per call is bounded.
 - Most of arithmetic operations are checked.
 - Most of numeric casts are checked.
-- Rust panics will be caught at the FFI boundary.
+- Rust panics do not cross the FFI boundary. Every function that does any work catches them and
+  returns the same value as for a font without the requested data. This requires a build with
+  `panic = "unwind"`, which is the default one. A panic is still a bug, please report it.
+- NULL is accepted as a face, as font data and as any output pointer, and is never dereferenced.
+
+What the caller is responsible for:
+
+- The memory for a face has to be aligned for the largest scalar type. `malloc` does this.
+  `ttfp_face_init` fails if the memory isn't aligned as required.
+- The font data must outlive the face and must not be modified.
+- `ttfp_get_variation_coordinates` returns an array of `ttfp_get_variation_coordinates_count`
+  elements. Which can be less than `ttfp_get_variation_axes_count`.
+- The outline builder functions must return normally: no C++ exceptions and no `longjmp`.
 
 ## Header generation
 
