@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use ttf_parser::gpos::{Device, PairAdjustment, PositioningSubtable, SingleAdjustment};
 use ttf_parser::opentype_layout::LookupSubtable;
 use ttf_parser::{
-    Face, GlyphId, LazyArray16, LazyArray32, NormalizedCoordinate, OutlineBuilder, Tag,
+    CFFError, Face, GlyphId, LazyArray16, LazyArray32, NormalizedCoordinate, OutlineBuilder, Tag,
     fonts_in_collection,
 };
 
@@ -658,13 +658,123 @@ fn cff_cid_font_dict_matrix() {
     assert_eq!(outline_cff(2048, None, Some(None)), expected);
     assert_eq!(outline_cff(1000, None, Some(Some(EM_1000))), expected);
     assert_eq!(outline_cff(1000, Some(EM_1000), Some(None)), expected);
-    assert_eq!(outline_cff(1000, Some(EM_1000), Some(Some(IDENTITY))), expected);
-    assert_eq!(outline_cff(1000, Some(IDENTITY), Some(Some(EM_1000))), expected);
-    assert_eq!(outline_cff(1000, Some(EM_1000), Some(Some(EM_1000))), expected);
+    assert_eq!(
+        outline_cff(1000, Some(EM_1000), Some(Some(IDENTITY))),
+        expected
+    );
+    assert_eq!(
+        outline_cff(1000, Some(IDENTITY), Some(Some(EM_1000))),
+        expected
+    );
+    assert_eq!(
+        outline_cff(1000, Some(EM_1000), Some(Some(EM_1000))),
+        expected
+    );
 
     let half = ["0.5", "0", "0", "0.5", "0", "0"];
     assert_eq!(
         outline_cff(1000, Some(EM_1000), Some(Some(half))),
         ["M 50 100", "L 75 100", "Z"]
     );
+}
+
+/// Counts drawing commands.
+#[derive(Default)]
+struct Count(u64);
+
+impl OutlineBuilder for Count {
+    fn move_to(&mut self, _: f32, _: f32) {
+        self.0 += 1;
+    }
+
+    fn line_to(&mut self, _: f32, _: f32) {
+        self.0 += 1;
+    }
+
+    fn quad_to(&mut self, _: f32, _: f32, _: f32, _: f32) {
+        self.0 += 1;
+    }
+
+    fn curve_to(&mut self, _: f32, _: f32, _: f32, _: f32, _: f32, _: f32) {
+        self.0 += 1;
+    }
+
+    fn close(&mut self) {
+        self.0 += 1;
+    }
+}
+
+// The number of subroutine calls is limited, but a single subroutine can be megabytes long.
+#[test]
+fn cff_work_per_subroutine_is_bounded() {
+    // `0 0 rlineto` over and over.
+    let subroutine = [139, 139, 5].repeat(200_000);
+    // `0 0 rmoveto`, then 4000 calls to the subroutine 0. The bias is 107.
+    let mut char_string = vec![139, 139, 21];
+    char_string.extend([139 - 107, 29].repeat(4000));
+
+    let mut cff1_char_string = char_string.clone();
+    cff1_char_string.push(14); // endchar
+    let mut top_dict = Vec::new();
+    let mut build = |char_strings_offset: usize| {
+        top_dict.clear();
+        top_dict.extend(dict_int(char_strings_offset));
+        top_dict.push(17);
+        let mut d = vec![1, 0, 4, 0];
+        d.extend(cff_index(&[]));
+        d.extend(cff_index(std::slice::from_ref(&top_dict)));
+        d.extend(cff_index(&[]));
+        d.extend(cff_index(std::slice::from_ref(&subroutine)));
+        let offset = d.len();
+        d.extend(cff_index(std::slice::from_ref(&cff1_char_string)));
+        (d, offset)
+    };
+    let (_, offset) = build(0);
+    let (data, _) = build(offset);
+    let table = ttf_parser::cff::Table::parse(&data).unwrap();
+    let result = bounded(|| table.outline(GlyphId(0), &mut Count::default()));
+    assert_eq!(result.unwrap_err(), CFFError::SubroutineCallLimitReached);
+
+    // An INDEX of CFF2 has a 32-bit count.
+    let cff2_index = |item: &[u8]| {
+        let mut d = cff_index(&[item.to_vec()]);
+        d.splice(0..0, [0, 0]);
+        d
+    };
+    let subroutines = cff2_index(&subroutine);
+    let mut data = vec![2, 0, 5, 0, 6]; // header, the length of the Top DICT
+    data.extend(dict_int(5 + 6 + subroutines.len()));
+    data.push(17);
+    data.extend(subroutines);
+    data.extend(cff2_index(&char_string));
+    let table = ttf_parser::cff2::Table::parse(&data).unwrap();
+    let result = bounded(|| table.outline(&[], GlyphId(0), &mut Count::default()));
+    assert_eq!(result.unwrap_err(), CFFError::SubroutineCallLimitReached);
+}
+
+#[test]
+fn cff2_private_dicts_are_parsed_in_linear_time() {
+    // Lots of Font DICTs with the same large Private DICT, which has no operators.
+    const ITEMS: usize = 20_000;
+    const PRIVATE_DICT_LEN: usize = 200_000;
+    const HEADER: usize = 5 + 13;
+    const FONT_DICTS: usize = HEADER + 4;
+    const PRIVATE_DICT: usize = FONT_DICTS + 4 + 1 + (ITEMS + 1) * 4 + ITEMS * 11;
+
+    let mut font_dict = dict_int(PRIVATE_DICT_LEN);
+    font_dict.extend(dict_int(PRIVATE_DICT));
+    font_dict.push(18); // Private
+    assert_eq!(font_dict.len(), 11);
+
+    let mut data = vec![2, 0, 5, 0, 13]; // header
+    data.extend(dict_int(HEADER)); // the empty INDEX of global subroutines will do
+    data.push(17); // CharStrings
+    data.extend(dict_int(FONT_DICTS));
+    data.extend([12, 36]); // FDArray
+    data.extend(be32(0)); // global subroutines
+    data.extend([0, 0]); // the upper half of the number of Font DICTs
+    data.extend(cff_index(&vec![font_dict; ITEMS]));
+    assert_eq!(data.len(), PRIVATE_DICT);
+    data.extend(vec![139; PRIVATE_DICT_LEN]);
+    bounded(|| assert!(ttf_parser::cff2::Table::parse(&data).is_some()));
 }

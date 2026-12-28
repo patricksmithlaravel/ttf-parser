@@ -19,7 +19,8 @@ use super::index::{Index, parse_index, skip_index};
 #[cfg(feature = "glyph-names")]
 use super::std_names::STANDARD_NAMES;
 use super::{
-    Builder, CFFError, IsEven, StringId, calc_subroutine_bias, conv_subroutine_index, f32_abs,
+    Builder, CFFError, IsEven, MAX_CHAR_STRING_ITEMS, StringId, calc_subroutine_bias,
+    conv_subroutine_index, f32_abs,
 };
 use crate::parser::{LazyArray16, NumFrom, Stream, TryNumFrom};
 use crate::{DummyOutline, GlyphId, OutlineBuilder, Rect, RectF};
@@ -37,9 +38,8 @@ const MAX_ARGUMENTS_STACK_LEN: usize = 48;
 // magnitude on attacker-controlled fonts. So we additionally bound the *total*
 // number of subroutine invocations per glyph. Measured across a 372-font corpus, no
 // real glyph exceeds ~512 invocations, so this leaves 8x headroom while turning the
-// exponential blowup into a linear one. The cap bounds the call count and not the work
-// per call, so keeping it tight matters: every factor of slack is work an attacker can
-// still buy by pointing the calls at one large subroutine.
+// exponential blowup into a linear one. The work per call is bounded separately by
+// `MAX_CHAR_STRING_ITEMS`.
 const MAX_SUBROUTINE_CALLS: u32 = 4_096;
 
 const TWO_BYTE_OPERATOR_MARK: u8 = 12;
@@ -440,6 +440,8 @@ struct CharStringParserContext<'a> {
     /// Total number of local/global subroutine invocations for this glyph.
     /// Bounded by `MAX_SUBROUTINE_CALLS` to prevent work amplification.
     subr_calls: u32,
+    /// The number of charstring items that can still be processed.
+    items_left: u32,
 }
 
 impl CharStringParserContext<'_> {
@@ -478,6 +480,7 @@ fn parse_char_string(
         glyph_id,
         local_subrs,
         subr_calls: 0,
+        items_left: MAX_CHAR_STRING_ITEMS,
     };
 
     let mut inner_builder = Builder {
@@ -529,6 +532,11 @@ fn _parse_char_string(
 ) -> Result<(), CFFError> {
     let mut s = Stream::new(char_string);
     while !s.at_end() {
+        ctx.items_left = ctx
+            .items_left
+            .checked_sub(1)
+            .ok_or(CFFError::SubroutineCallLimitReached)?;
+
         let op = s.read::<u8>().ok_or(CFFError::ReadOutOfBounds)?;
         match op {
             0 | 2 | 9 | 13 | 15 | 16 | 17 => {

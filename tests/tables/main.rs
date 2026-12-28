@@ -21,7 +21,7 @@
 #[rustfmt::skip] mod sbix;
 #[rustfmt::skip] mod trak;
 
-use ttf_parser::{fonts_in_collection, Face, FaceParsingError};
+use ttf_parser::{Face, FaceParsingError, fonts_in_collection};
 
 #[allow(dead_code)]
 #[derive(Clone, Copy)]

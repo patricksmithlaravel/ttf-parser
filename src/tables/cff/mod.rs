@@ -30,6 +30,8 @@ pub enum CFFError {
     MissingEndChar,
     DataAfterEndChar,
     NestingLimitReached,
+    /// A charstring has called too many subroutines or, counting each execution of
+    /// a subroutine, consists of too many operators and operands.
     SubroutineCallLimitReached,
     ArgumentsStackLimitReached,
     InvalidArgumentsStackLength,
@@ -45,6 +47,14 @@ pub enum CFFError {
     #[cfg(feature = "variable-fonts")]
     BlendRegionsLimitReached,
 }
+
+/// The maximum number of charstring operators and operands to process per glyph.
+///
+/// The number of subroutine calls is limited as well, but not the work per call, and a subroutine
+/// can be as large as the font itself. A megabyte sized one that is called thousands of times
+/// takes seconds. No real glyph comes close to this limit: it would need a megabytes long
+/// charstring on its own. ~keep
+pub(crate) const MAX_CHAR_STRING_ITEMS: u32 = 4_000_000;
 
 pub(crate) struct Builder<'a> {
     builder: &'a mut dyn OutlineBuilder,
@@ -87,10 +97,7 @@ impl<'a> Builder<'a> {
     #[inline]
     fn transform(&self, x: f32, y: f32) -> (f32, f32) {
         match self.transform {
-            Some(ref m) => (
-                x * m.sx + y * m.kx + m.tx,
-                x * m.ky + y * m.sy + m.ty,
-            ),
+            Some(ref m) => (x * m.sx + y * m.kx + m.tx, x * m.ky + y * m.sy + m.ty),
             None => (x, y),
         }
     }
