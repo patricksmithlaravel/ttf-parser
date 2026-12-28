@@ -1,0 +1,22 @@
+# The code of all fuzz targets. It doesn't depend on libFuzzer, so it can be checked and run
+# without `cargo-fuzz` and a nightly toolchain.
+[package]
+name = "ttf-parser-fuzz-targets"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[features]
+default = ["variable-fonts"]
+# Required by `c-api/lib.rs`, which is included as a module.
+variable-fonts = []
+
+[dependencies]
+ttf-parser = { path = "../..", features = ["gvar-alloc"] }
+
+# Unit tests of `c-api/lib.rs` belong to that crate.
+[lib]
+test = false
+doctest = false

@@ -18,7 +18,7 @@ edition = "2024"
 rust-version = "1.88.0"
 # `benches` is a separate crate. Its files don't build as a part of this one.
 autobenches = false
-exclude = ["benches/", "tests/", "testing-tools/", "examples/", "meson.build"]
+exclude = ["benches/", "tests/", "fuzz/", "testing-tools/", "examples/", "meson.build"]
 
 [dependencies]
 core_maths = { version = "0.1.1", optional = true } # only for no_std builds
