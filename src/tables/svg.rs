@@ -70,7 +70,7 @@ impl<'a> SvgDocumentsList<'a> {
         let record = self.records.get(index)?;
         let offset = record.svg_doc_offset?.to_usize();
         self.data
-            .get(offset..offset + usize::num_from(record.svg_doc_length))
+            .get(offset..offset.checked_add(usize::num_from(record.svg_doc_length))?)
             .map(|data| SvgDocument {
                 data,
                 start_glyph_id: record.start_glyph_id,

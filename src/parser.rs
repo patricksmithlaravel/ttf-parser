@@ -745,7 +745,9 @@ impl<'a> Stream<'a> {
     /// Doesn't check bounds.
     #[inline]
     pub fn advance(&mut self, len: usize) {
-        self.offset += len;
+        // Saturating, because the sum can overflow on a 32-bit target. A stream at such an offset
+        // behaves like any other one that is past the end of the data: nothing can be read. ~keep
+        self.offset = self.offset.saturating_add(len);
     }
 
     /// Advances by the specified `len` and checks for bounds.
@@ -773,7 +775,8 @@ impl<'a> Stream<'a> {
     /// Parses the type from the steam at offset.
     #[inline]
     pub fn read_at<T: FromData>(data: &[u8], offset: usize) -> Option<T> {
-        data.get(offset..offset + T::SIZE).and_then(T::parse)
+        data.get(offset..offset.checked_add(T::SIZE)?)
+            .and_then(T::parse)
     }
 
     /// Reads N bytes from the stream.

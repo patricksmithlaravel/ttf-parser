@@ -491,7 +491,7 @@ impl<'a> ClassMatrix<'a> {
         let count = usize::num_from(u32::from(counts.0) * u32::from(counts.1));
         // Max len is 32, so u8 is just enough.
         let record_len = (flags.0.size() + flags.1.size()) as u8;
-        let matrix = s.read_bytes(count * usize::from(record_len))?;
+        let matrix = s.read_bytes(count.checked_mul(usize::from(record_len))?)?;
         Some(Self {
             table_data,
             matrix,

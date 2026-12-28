@@ -284,10 +284,12 @@ impl<'a, T: FromData> ExtendedStateTable<'a, T> {
             class = u16::from(class::OUT_OF_BOUNDS);
         }
 
-        let state_idx =
-            usize::from(state) * usize::num_from(self.number_of_classes) + usize::from(class);
+        // `number_of_classes` is a raw u32, so this can overflow on a 32-bit target.
+        let state_idx = usize::from(state)
+            .checked_mul(usize::num_from(self.number_of_classes))?
+            .checked_add(usize::from(class))?;
 
-        let entry_idx: u16 = Stream::read_at(self.state_array, state_idx * u16::SIZE)?;
+        let entry_idx: u16 = Stream::read_at(self.state_array, state_idx.checked_mul(u16::SIZE)?)?;
         Stream::read_at(
             self.entry_table,
             usize::from(entry_idx) * GenericStateEntry::<T>::SIZE,

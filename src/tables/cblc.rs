@@ -117,7 +117,10 @@ fn select_index_subtable(
         let offset = s.read::<Offset32>()?;
 
         if (start_glyph_id..=end_glyph_id).contains(&glyph_id) {
-            let offset = size_table.subtable_array_offset.to_usize() + offset.to_usize();
+            let offset = size_table
+                .subtable_array_offset
+                .to_usize()
+                .checked_add(offset.to_usize())?;
             return Some(IndexSubtableInfo {
                 start_glyph_id,
                 offset,
@@ -227,11 +230,13 @@ impl<'a> Table<'a> {
             1 => {
                 s.advance(usize::from(glyph_diff) * Offset32::SIZE);
                 let offset = s.read::<Offset32>()?;
-                image_offset += offset.to_usize();
+                image_offset = image_offset.checked_add(offset.to_usize())?;
             }
             2 => {
                 let image_size = s.read::<u32>()?;
-                image_offset += usize::from(glyph_diff).checked_mul(usize::num_from(image_size))?;
+                image_offset = image_offset.checked_add(
+                    usize::from(glyph_diff).checked_mul(usize::num_from(image_size))?,
+                )?;
                 metrics.height = s.read::<u8>()?;
                 metrics.width = s.read::<u8>()?;
                 metrics.x = s.read::<i8>()?;
@@ -240,14 +245,14 @@ impl<'a> Table<'a> {
             3 => {
                 s.advance(usize::from(glyph_diff) * Offset16::SIZE);
                 let offset = s.read::<Offset16>()?;
-                image_offset += offset.to_usize();
+                image_offset = image_offset.checked_add(offset.to_usize())?;
             }
             4 => {
                 let num_glyphs = s.read::<u32>()?;
                 let num_glyphs = num_glyphs.checked_add(1)?;
                 let pairs = s.read_array32::<GlyphIdOffsetPair>(num_glyphs)?;
                 let pair = pairs.into_iter().find(|pair| pair.glyph_id == glyph_id)?;
-                image_offset += pair.offset.to_usize();
+                image_offset = image_offset.checked_add(pair.offset.to_usize())?;
             }
             5 => {
                 let image_size = s.read::<u32>()?;
