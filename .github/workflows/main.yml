@@ -2,33 +2,51 @@ name: Rust
 
 on: [push, pull_request]
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
+  # Install only what a job asks for.
+  RUSTUP_AUTO_INSTALL: 0
+
+# Third-party actions run with access to the checkout, so there is only one, and it is pinned to
+# a full commit hash. A tag can be moved.
 
 jobs:
-  # Separate from `build` so it reports independently and does not run once per
-  # toolchain: linting is toolchain-independent and needs no Rust installed.
   lint:
     runs-on: ubuntu-latest
+    env:
+      # Pinned, because every new release of clippy brings new lints, which would turn
+      # unrelated changes red.
+      RUSTUP_TOOLCHAIN: 1.98.0
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
-
-      - name: Install poly
-        uses: Goldziher/poly@v0
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
-          # Pinned: the `latest` path resolves a release at run time, which would
-          # let a new poly release turn every open PR red without a commit here.
-          version: 0.19.2
+          persist-credentials: false
 
-      # `--no-workspace` keeps poly from shelling out to cargo clippy, cargo-deny and
-      # friends. This crate has never had a clippy config, so that would be an
-      # unbounded set of new findings, and this job has no Rust toolchain anyway.
-      - name: Lint
-        run: poly lint --no-workspace .
+      - name: Install toolchain
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy
 
+      # The root package is not a workspace, so other crates have to be checked separately.
       - name: Check formatting
-        run: poly fmt --check .
+        run: |
+          cargo fmt --check
+          cargo fmt --check --manifest-path c-api/Cargo.toml
+          cargo fmt --check --manifest-path fuzz/targets/Cargo.toml
+
+      - name: Clippy
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Clippy without std
+        run: cargo clippy --no-default-features --features=no-std-float -- -D warnings
+
+      - name: Clippy (C API)
+        run: cargo clippy --manifest-path c-api/Cargo.toml --all-targets -- -D warnings
+
+      - name: Clippy (fuzz targets)
+        run: cargo clippy --manifest-path fuzz/targets/Cargo.toml --all-targets -- -D warnings
 
   build:
     runs-on: ubuntu-latest
@@ -38,24 +56,16 @@ jobs:
           # Must match `rust-version` in Cargo.toml.
           - 1.88.0
           - stable
+    env:
+      RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
 
       - name: Install toolchain
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ matrix.rust }}
-
-      # The c-api and benches crates are outside the root package, so each needs
-      # its own cache entry.
-      - name: Cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            . -> target
-            c-api -> target
-            benches -> target
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown
 
       - name: Build with no default features
         run: cargo build --no-default-features --features=no-std-float
@@ -75,14 +85,21 @@ jobs:
       - name: Build with all features
         run: cargo build --all-features
 
+      # The only 32-bit target here, which also has no `std` in these builds.
+      - name: Check WASM
+        run: |
+          cargo check --target wasm32-unknown-unknown --no-default-features --features=no-std-float
+          cargo check --target wasm32-unknown-unknown --no-default-features --features=no-std-float,alloc,variable-fonts,gvar-alloc
+
+      # Includes a short run of the mutation test.
       - name: Run tests
-        run: cargo test
+        run: cargo test --all-features
 
       # debug_assert! is compiled out in release, so debug and release can disagree about
       # whether malformed input panics or is rejected cleanly. Running only debug hid a
       # failing test on main for months.
       - name: Run tests (release)
-        run: cargo test --release
+        run: cargo test --all-features --release
 
       - name: Build C API
         working-directory: c-api
@@ -105,6 +122,37 @@ jobs:
           gcc test.c -o test -L./target/debug/ -lttfparser -Werror -fsanitize=address
           env LD_LIBRARY_PATH=./target/debug/ ./test
 
+      # Checks that the fuzz targets are up to date with the API. Runs them on the test fonts,
+      # but not under a fuzzer.
+      - name: Test fuzz targets
+        working-directory: fuzz/targets
+        run: cargo test
+
       - name: Build benches
         working-directory: benches
         run: cargo bench dummy # `cargo build` will not actually build it
+
+  # Every run tests the same inputs, so this is not a replacement for a fuzzer.
+  # It is long enough to find most of the simple mistakes, though.
+  mutation:
+    runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - name: Checkout
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install toolchain
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+
+      # Optimized, but with everything that detects defects.
+      - name: Test damaged fonts
+        run: cargo test --all-features --release --test mutation -- --nocapture
+        env:
+          CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS: true
+          CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: true
+          TTF_MUTATION_SECONDS: 120
+          # Not the ones that `cargo test` runs in the `build` job.
+          TTF_MUTATION_START: 100
