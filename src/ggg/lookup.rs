@@ -3,6 +3,9 @@ use crate::parser::{
 };
 
 /// A list of [`Lookup`] values.
+///
+/// An iterator skips lookups that are missing or malformed, so a position in it is not necessarily
+/// a lookup index. Use `get` with an index from a feature or a rule.
 pub type LookupList<'a> = LazyOffsetArray16<'a, Lookup<'a>>;
 
 /// A [Lookup Table](https://docs.microsoft.com/en-us/typography/opentype/spec/chapter2#lookup-table).

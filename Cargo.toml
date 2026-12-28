@@ -1,6 +1,6 @@
 [package]
 name = "ttf-parser"
-version = "0.25.1"
+version = "0.25.2"
 authors = [
   "Caleb Maclennan <caleb@alerque.com>",
   "Laurenz Stampfl <laurenz.stampfl@gmail.com>",
@@ -11,8 +11,7 @@ keywords = ["ttf", "truetype", "opentype"]
 categories = ["parser-implementations"]
 license = "MIT OR Apache-2.0"
 description = "A high-level, safe, zero-allocation font parser for TrueType, OpenType, and AAT."
-repository = "https://github.com/harfbuzz/ttf-parser"
-documentation = "https://docs.rs/ttf-parser/"
+repository = "https://github.com/patricksmithlaravel/ttf-parser"
 readme = "README.md"
 edition = "2024"
 rust-version = "1.88.0"

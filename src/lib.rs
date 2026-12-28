@@ -26,8 +26,9 @@ Font parsing starts with a [`Face`].
 - The library must not panic. Any panic considered as a critical bug and should be reported.
 - The library forbids unsafe code.
 - No heap allocations, so crash due to OOM is not possible.
-- All recursive methods have a depth limit.
-- Technically, should use less than 64KiB of stack in worst case scenario.
+- All recursive methods have a depth limit, and the total work per call is limited as well.
+- Needs less than 128KiB of stack in the worst case. Your implementations of [`OutlineBuilder`] and
+  [`colr::Painter`] come on top of that.
 - Most of arithmetic operations are checked.
 - Most of numeric casts are checked.
 */
@@ -1458,10 +1459,11 @@ impl<'a> Face<'a> {
 
     /// Checks that face is marked as *Italic*.
     ///
-    /// Consults `OS/2.fsSelection`'s ITALIC bit (and, for OS/2 version 4+, its
-    /// OBLIQUE bit — see [`Face::style()`]) and `head.macStyle`'s Italic bit
-    /// (bit 1). These are the two italic flags the OpenType spec treats as
-    /// authoritative.
+    /// Consults the ITALIC bit of `OS/2.fsSelection` and the Italic bit of `head.macStyle`. These
+    /// are the two italic flags the OpenType spec treats as authoritative.
+    ///
+    /// An oblique face isn't italic, see [`Face::is_oblique`]. A face that only has a slant angle
+    /// and sets neither of the flags isn't either. Use [`Face::italic_angle`] to detect it.
     #[inline]
     pub fn is_italic(&self) -> bool {
         // `post.italicAngle` is intentionally not consulted: the spec says it

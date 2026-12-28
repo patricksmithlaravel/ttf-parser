@@ -28,14 +28,15 @@ will work out whether the cause is in scope.
 
 ## Repository layout
 
-The repository root is **not** a Cargo workspace. It holds four independent crates:
+The repository root is **not** a Cargo workspace. It holds several independent crates:
 
 | Path | What it is |
 |---|---|
 | `.` | the `ttf-parser` library |
 | `c-api/` | C bindings, producing `libttfparser` and a cbindgen-generated `ttfparser.h` |
 | `benches/` | benchmarks against stb_truetype, FreeType and others |
-| `testing-tools/ttf-fuzz/` | legacy afl fuzz targets, unmaintained (see below) |
+| `fuzz/` | cargo-fuzz targets (see below) |
+| `fuzz/targets/` | the code of those targets, which doesn't depend on a fuzzer |
 
 `testing-tools/font-view/` is a Qt/C++ visual debugging tool. It is not built by CI.
 
@@ -71,8 +72,8 @@ float arithmetic or anything behind a `#[cfg(feature = ...)]`, build the no-std 
 ### Tests, in both profiles
 
 ```sh
-cargo test
-cargo test --release
+cargo test --all-features
+cargo test --all-features --release
 ```
 
 **Run both.** `debug_assert!` is compiled out in release, so the two profiles can disagree
@@ -114,20 +115,14 @@ cargo bench dummy   # `cargo build` does not actually build them
 
 ## Linting and formatting
 
-Both are enforced in CI and both must pass:
+Both are enforced in CI and both must pass, in the root, `c-api/` and `fuzz/targets/`:
 
 ```sh
-poly lint --no-workspace .
-poly fmt --check .
-poly fmt --fix .          # to apply
+cargo fmt --check
+cargo clippy --all-targets --all-features -- -D warnings
 ```
 
-`--no-workspace` matters: without it, `poly lint` shells out to `cargo clippy` and friends.
-This crate has never carried a clippy configuration, so that produces an unbounded set of
-findings unrelated to your change.
-
-Configuration lives in `poly.toml`. Two exclusions are deliberate and should not be removed
-without discussion:
+Two things are deliberately not formatted:
 
 - **`tests/tables/**`** — hand-built binary fixtures where one source line is one logical
   record and the trailing comment names it. A formatter puts each literal on its own line,
@@ -145,17 +140,14 @@ search invariant a function relies on, why `deltas_are_zero` overrides `deltas_a
 the operand layout of a CFF charstring. Deleting them destroys knowledge that took someone a
 spec reading to acquire.
 
-Do not run comment-stripping tools over this repository. `poly`'s `uncomment` engine is
-pinned off in `poly.toml`, with `per-file-ignores` on the `comment` and `doc-comment`
-diagnostic codes as a backstop that survives a later config change. Note that a standalone
-`uncomment` binary exists outside `poly` and **no `poly.toml` can govern it** — that one is
-guarded by review only.
+Do not run comment-stripping tools over this repository.
 
 Mark a comment that carries non-inferrable rationale with `~keep`.
 
 ## Writing tests
 
 Tests live in `tests/tables/`, one module per table, registered in `tests/tables/main.rs`.
+Tests for malformed fonts that caused a panic or excessive work are in `tests/regressions.rs`.
 Build fixtures inline with the `convert(&[Unit...])` helper rather than committing binary
 font files; `tests/tables/cff1.rs` shows the pattern for something as involved as a full
 CFF font.
@@ -217,10 +209,13 @@ both styles. New commits use the convention.
 
 ## Fuzzing
 
-`testing-tools/ttf-fuzz/` is **not maintained** and does not compile — it has called
-`Face::parse` expecting an `Option` since that function started returning a `Result` in
-0.8.0. Do not use it as a starting point.
+`tests/mutation.rs` calls the whole API on damaged fonts and is a part of `cargo test`. After
+a change of the parsing code, run it for longer than the default few seconds:
 
-The crate is fuzzed by OSS-Fuzz, whose targets are currently vendored in the `google/oss-fuzz`
-repository rather than here. See the open issue about OSS-Fuzz project ownership before
-investing effort in fuzzing infrastructure.
+```sh
+TTF_MUTATION_SECONDS=600 cargo test --all-features --test mutation -- --nocapture
+```
+
+See the start of that file for more options. [fuzz/README.md](./fuzz/README.md) describes how to
+use an actual fuzzer. If you add a public method, add it to `fuzz/targets/src/exercise.rs`,
+which is used by both.
