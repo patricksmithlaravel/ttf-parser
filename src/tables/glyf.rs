@@ -239,14 +239,6 @@ pub(crate) struct GlyphPointsIter<'a> {
     pub points_left: u16, // Number of points left in the glyph.
 }
 
-#[cfg(feature = "variable-fonts")]
-impl GlyphPointsIter<'_> {
-    #[inline]
-    pub fn current_contour(&self) -> u16 {
-        self.endpoints.index - 1
-    }
-}
-
 impl<'a> Iterator for GlyphPointsIter<'a> {
     type Item = GlyphPoint;
 
@@ -445,7 +437,67 @@ pub(crate) const MAX_COMPONENTS: u8 = 32;
 // while staying under the depth cap and needing only `depth+1` distinct glyphs. This budget caps
 // the total number of component visits for one top-level `outline_glyph`/`outline` call,
 // independent of depth or branching factor.
-pub(crate) const MAX_COMPONENT_VISITS: u32 = 100_000;
+const MAX_COMPONENT_VISITS: u32 = 100_000;
+
+// The number of visits doesn't bound the work per visit. A simple glyph can have 65535 points
+// that take just 512 bytes, so 100,000 visits are billions of points. Therefore points are
+// limited as well. In a variable glyph, each variation tuple has to be applied to each point,
+// so there it's points multiplied by tuples. This is orders of magnitude more than what
+// the most complex real glyphs need. ~keep
+const MAX_WORK: u32 = 4_000_000;
+
+/// A limit on the total work per one top-level `outline` call.
+pub(crate) struct Budget {
+    visits: u32,
+    work: u32,
+    exceeded: bool,
+}
+
+impl Budget {
+    #[inline]
+    pub fn new() -> Self {
+        Budget {
+            visits: MAX_COMPONENT_VISITS,
+            work: MAX_WORK,
+            exceeded: false,
+        }
+    }
+
+    /// Accounts for a visited glyph. Returns `None` when there were too many of them.
+    #[inline]
+    pub fn visit(&mut self) -> Option<()> {
+        Self::take(&mut self.visits, 1, &mut self.exceeded)
+    }
+
+    /// Accounts for `n` points or anything else that takes about the same time.
+    ///
+    /// Returns `None` when there were too many of them.
+    #[inline]
+    pub fn spend(&mut self, n: u32) -> Option<()> {
+        Self::take(&mut self.work, n, &mut self.exceeded)
+    }
+
+    #[inline]
+    fn take(left: &mut u32, n: u32, exceeded: &mut bool) -> Option<()> {
+        match left.checked_sub(n) {
+            Some(n) => {
+                *left = n;
+                Some(())
+            }
+            None => {
+                *exceeded = true;
+                None
+            }
+        }
+    }
+
+    /// Checks if any of the calls above has failed.
+    #[cfg(feature = "variable-fonts")]
+    #[inline]
+    pub fn is_exceeded(&self) -> bool {
+        self.exceeded
+    }
+}
 
 #[allow(clippy::comparison_chain)]
 #[inline]
@@ -454,14 +506,14 @@ fn outline_impl(
     glyf_table: &[u8],
     data: &[u8],
     depth: u8,
-    budget: &mut u32,
+    budget: &mut Budget,
     builder: &mut Builder,
 ) -> Option<Option<Rect>> {
     if depth >= MAX_COMPONENTS {
         return None;
     }
 
-    *budget = budget.checked_sub(1)?;
+    budget.visit()?;
 
     let mut s = Stream::new(data);
     let number_of_contours = s.read::<i16>()?;
@@ -472,7 +524,9 @@ fn outline_impl(
 
         // u16 casting is safe, since we already checked that the value is positive.
         let number_of_contours = NonZeroU16::new(number_of_contours as u16)?;
-        for point in parse_simple_outline(s.tail()?, number_of_contours)? {
+        let points = parse_simple_outline(s.tail()?, number_of_contours)?;
+        budget.spend(u32::from(points.points_left))?;
+        for point in points {
             builder.push_point(
                 f32::from(point.x),
                 f32::from(point.y),
@@ -483,6 +537,8 @@ fn outline_impl(
     } else if number_of_contours < 0 {
         // Composite glyph.
         for comp in CompositeGlyphIter::new(s.tail()?) {
+            // A component that refers to a missing glyph isn't a visit, but isn't free either.
+            budget.spend(1)?;
             if let Some(range) = loca_table.glyph_range(comp.glyph_id) {
                 if let Some(glyph_data) = glyf_table.get(range) {
                     let transform = Transform::combine(builder.transform, comp.transform);
@@ -626,7 +682,7 @@ impl<'a> Table<'a> {
     pub fn outline(&self, glyph_id: GlyphId, builder: &mut dyn OutlineBuilder) -> Option<Rect> {
         let mut b = Builder::new(Transform::default(), RectF::new(), builder);
         let glyph_data = self.get(glyph_id)?;
-        let mut budget = MAX_COMPONENT_VISITS;
+        let mut budget = Budget::new();
         outline_impl(
             self.loca_table,
             self.data,
@@ -663,10 +719,12 @@ impl<'a> Table<'a> {
     }
 
     /// Returns the number of points in this outline.
+    #[cfg(feature = "variable-fonts")]
     pub(crate) fn outline_points(&self, glyph_id: GlyphId) -> u16 {
         self.outline_points_impl(glyph_id).unwrap_or(0)
     }
 
+    #[cfg(feature = "variable-fonts")]
     fn outline_points_impl(&self, glyph_id: GlyphId) -> Option<u16> {
         let data = self.get(glyph_id)?;
         let mut s = Stream::new(data);
@@ -683,7 +741,7 @@ impl<'a> Table<'a> {
         } else if number_of_contours < 0 {
             // Composite glyph.
             let components = CompositeGlyphIter::new(s.tail()?);
-            Some(components.clone().count() as u16)
+            u16::try_from(components.count()).ok()
         } else {
             // An empty glyph.
             None

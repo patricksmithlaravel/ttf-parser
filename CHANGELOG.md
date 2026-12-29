@@ -4,9 +4,119 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](http://keepachangelog.com/)
 and this project adheres to [Semantic Versioning](http://semver.org/).
 
-## [Unreleased]
+## Unreleased
 
-### Added
+## [0.25.2] - 2026-12-28
+
+This is the first version of [the fork](https://github.com/patricksmithlaravel/ttf-parser). It isn't published
+to crates.io. It consists of the changes made in the original repository after 0.25.1, which were
+never released, and of the fixes described in the first part below.
+
+The version number allows replacing the original crate via `[patch.crates-io]`. It does not mean
+that there are no breaking changes. The original repository already had some, and they were kept,
+see [Breaking changes since 0.25.1](#breaking-changes-since-0251).
+
+### Fixed
+#### Panics
+- (`kern`) `StateTable::new_state` divided by zero, including release builds.
+- Arithmetic overflows. All of them panicked in builds with overflow checks and produced wrong
+  results otherwise:
+  - `Face::height` and `Face::vertical_height`.
+  - Item variation store: the row length and the region index (`HVAR`, `VVAR`, `MVAR`, `GDEF`,
+    `CFF2`, `COLR`).
+  - (`GPOS`/`MATH`) The size range of a device table.
+  - (`kerx`) The sum of row and column indices in a format 6 subtable.
+  - (`gvar`) The offset of packed deltas.
+  - `LazyArrayIter16` and `LazyArrayIter32`, which started over after the end of a 65535 items
+    long array.
+  - Offsets in `CBLC`, `COLR`, `GPOS`, `STAT`, `SVG`, `kerx`, `morx` and variation stores
+    on 32-bit targets.
+- A NaN or an infinity passed to `NormalizedCoordinate::from` or `Face::set_variation` no longer
+  hits a `debug_assert`.
+
+#### Excessive use of resources
+- (`gvar`) Deltas are inferred in linear time instead of quadratic. A glyph variation data
+  of a kilobyte could take 15 seconds.
+- (`glyf`/`gvar`) The number of points per outline is limited, and not just the number
+  of components. A kilobyte could take 50 seconds in a debug build.
+- (`CFF`/`CFF2`) The number of processed charstring items is limited, and not just the number
+  of subroutine calls. A 600KB font could take more than a minute per glyph in a debug build.
+- (`CFF2`) A table with many Font DICTs that refer to the same Private DICT is parsed
+  in linear time.
+- (`COLR`) Resolving variation deltas, searching for clip boxes, iterating over color stops
+  and v0 layers referred to from a v1 paint graph count towards the limit of work.
+- (`cmap`) `codepoints` and `codepoints_iter` are limited to the number of existing code points.
+  Up to 4 billion callbacks could be caused by 28 bytes.
+- `fonts_in_collection` checks that the data has space for that many fonts. A 12-byte file made
+  callers that loop over all fonts, like `fontdb`, run for 4 billion iterations.
+- (`COLR`) Painting needs up to 91KiB of stack in a debug build, and not 731KiB.
+
+#### Wrong results
+- (`CFF`) The font matrix, support for which was added after 0.25.1, is applied correctly:
+  - The vertical skew was multiplied by an already transformed coordinate.
+  - Fonts without a matrix and with a different `unitsPerEm` than 1000 were scaled.
+  - A bounding box was off by one when the matrix is a rounded value, like 0.000488281.
+  - The matrix of a Font DICT in CID fonts was ignored.
+- (`CFF2`) The last contour of every glyph is closed now. `OutlineBuilder::close` was not called.
+- (`cmap`) Format 4 subtables can map to glyph IDs above 0x7FFF.
+- (`GPOS`/`MATH`) The last deltas of a hinting device table were lost, up to all of them.
+- (`GPOS`) Device offsets in a pair adjustment format 1 subtable were resolved from a wrong
+  position, so its devices were missing or wrong.
+- (`COLR`) An invalid palette index in a v0 layer left a `Painter` with a clip that is never popped.
+
+#### C API
+- `ttfp_get_variation_coordinates_count` was added. There was no way to know the size of
+  the `ttfp_get_variation_coordinates` array, and it can be smaller
+  than `ttfp_get_variation_axes_count`.
+- All functions catch panics, and not just five of them.
+- NULL is accepted as font data, as a face and as an output pointer. `ttfp_face_init` checks
+  the alignment of the storage.
+- The license in the manifest is `MIT OR Apache-2.0`, just like in the main crate.
+
+### Changed
+#### Newly rejected input
+- `kern` state tables with zero classes.
+- Collections that are too short for the declared number of fonts: `fonts_in_collection` returns
+  `None`. `Face::parse` already failed for each font of such a collection.
+- (`GPOS`/`MATH`) Device tables with an end size below the start size, and the ones without enough
+  data for all of their sizes.
+- Glyphs that hit one of these limits per call: 4 million points (multiplied by the number
+  of variation tuples in variable glyphs), 4 million charstring items, 8 million steps while
+  painting a color glyph. Outlining and painting return `None`. In contrast to 0.25.1, a variable
+  outline or a color glyph that was cut off by a limit is never reported as a valid one.
+- Composite glyphs with more than 65535 components, only in variable fonts.
+
+#### Behavior
+- `Face::height` and `Face::vertical_height` saturate.
+- An infinity passed to `NormalizedCoordinate::from` and `Face::set_variation` selects the default
+  value and not the closest limit.
+- (`cmap`) `codepoints` and `codepoints_iter` of formats 12 and 13 skip values above 0x10FFFF.
+- (C API) The storage passed to `ttfp_face_init` must be aligned, otherwise the function fails.
+  It always had to be, but it was not documented.
+
+### Changes in the original repository
+
+Everything below was changed there after 0.25.1.
+
+#### Breaking changes since 0.25.1
+- The payloads of `loca::Table::Short` and `loca::Table::Long` have a different type,
+  and `loca::Table::len` returns `u32`.
+- `CFFError` has a new variant and is `#[non_exhaustive]`.
+- `head::Table` has a new public field.
+- `gvar-alloc` does not enable `std` anymore.
+- MSRV is 1.88 instead of 1.63.
+
+These do not produce a compilation error:
+- `Face::is_italic` ignores the italic angle. A face with an angle, but without the italic flags,
+  is not italic now.
+- `Face::set_variation` returns `None` for an unknown axis.
+- `Painter::push_clip` and `Painter::pop_clip` are called for `COLR` v0 glyphs as well.
+- (`GSUB`/`GPOS`) Iterators over lookups, and over all other lists of offsets, skip missing and
+  malformed items instead of stopping at them. So the position of an item is not necessarily
+  its index.
+- `CFF` outlines are transformed by the font matrix.
+
+#### Added
 - `alloc` build feature, for `no_std` builds with an allocator.
   `Name::to_string` and the `gvar-alloc` heap spill no longer require `std`.
   Thanks to [iriswebb](https://github.com/iriswebb).
@@ -17,9 +127,6 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
   Thanks to [scadastrangelove](https://github.com/scadastrangelove).
 - `core::error::Error` is implemented for `FaceParsingError` in `no_std` builds now.
   Thanks to [iriswebb](https://github.com/iriswebb).
-- (`CFF`) `cff::Table::parse_with_upem`, which applies the font matrix using the face's
-  units per em. `cff::Table::parse` keeps its original one-argument signature.
-  Thanks to [LaurenzV](https://github.com/LaurenzV).
 - (`OS/2`) `os2::Table::panose`, returning the ten raw PANOSE digits plus `FamilyType`
   and `is_bold`/`is_italic`/`is_monospaced`. The digits are public because their meaning
   depends on the family type and PANOSE defines more values than this crate models.
@@ -27,7 +134,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
   it: PANOSE is a design classification, not a style flag.
   Thanks to [inferiorhumanorgans](https://github.com/inferiorhumanorgans).
 
-### Changed
+#### Changed
 - (`loca`) `loca::Table::len` returns `u32` instead of `u16`, and the `Table::Short`/`Table::Long`
   payloads are `LazyArray32` instead of `LazyArray16`.
   Thanks to [asibahi](https://github.com/asibahi).
@@ -63,7 +170,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
   Thanks to [dereified](https://github.com/dereified).
 - Documented every field of `RawFaceTables`.
 
-### Fixed
+#### Fixed
 - (`CFF`) Bound the total number of subroutine invocations per glyph.
   `STACK_LIMIT` bounds nesting depth only, so work grew as fanout^depth:
   a 255-byte `CFF` table hung for over 30 seconds.
@@ -122,7 +229,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
   reading. `mapCount` is a raw `u32` and the index is scaled by the entry size.
 - (`COLR`) Variation delta indices are added with overflow checking. A `varIndexBase` near
   `u32::MAX` aborted in debug and wrapped to an unrelated delta index in release.
-- (`CFF`) Glyph outlines are transformed by the font matrix. Fonts with a non-default
+- (`CFF`) `Face::outline_glyph` transforms outlines by the font matrix. Fonts with a non-default
   `FontMatrix` were outlined at the wrong scale.
   Thanks to [tbodt](https://github.com/tbodt).
 - (`CFF2`) Fonts without a `vstore` can outline glyphs. The Top DICT entry is optional per
@@ -659,7 +766,7 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 - Initial release. Parsing of `cmap`, `glyf`, `head`, `hhea`, `hmtx`, `loca`, `maxp`, `name`,
   `OS/2`, `post`, `vhea` and `vmtx`, with `GDEF` and font-collection support.
 
-[Unreleased]: https://github.com/harfbuzz/ttf-parser/compare/v0.25.1...HEAD
+[0.25.2]: https://github.com/patricksmithlaravel/ttf-parser/compare/v0.25.1...main
 [0.25.1]: https://github.com/harfbuzz/ttf-parser/compare/v0.25.0...v0.25.1
 [0.25.0]: https://github.com/harfbuzz/ttf-parser/compare/v0.24.1...v0.25.0
 [0.24.1]: https://github.com/harfbuzz/ttf-parser/compare/v0.24.0...v0.24.1

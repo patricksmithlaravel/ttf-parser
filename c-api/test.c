@@ -1,3 +1,9 @@
+// The library is built with this feature by default.
+#ifndef TTFP_VARIABLE_FONTS
+#define TTFP_VARIABLE_FONTS
+#endif
+
+#include <alloca.h>
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,7 +41,53 @@ void close_path_cb(void *data)
     *counter += 1;
 }
 
+static void test_null_arguments(void)
+{
+    ttfp_face *face = (ttfp_face*)malloc(ttfp_face_size_of());
+    assert(ttfp_fonts_in_collection(NULL, 0) == -1);
+    assert(!ttfp_face_init(NULL, 0, 0, face));
+    assert(!ttfp_face_init(NULL, 0, 0, NULL));
+    assert(ttfp_get_glyph_index(NULL, 0x0041) == 0);
+    assert(ttfp_get_variation_coordinates_count(NULL) == 0);
+    assert(ttfp_get_variation_coordinates(NULL) == NULL);
+    free(face);
+}
+
+static void test_variable_font(void)
+{
+    FILE *file = fopen("../tests/fonts/colr_1_variable.ttf", "rb");
+    assert(file != NULL);
+    fseek(file, 0, SEEK_END);
+    long fsize = ftell(file);
+    fseek(file, 0, SEEK_SET);
+    char *font_data = (char*)malloc(fsize);
+    assert(fread(font_data, 1, fsize, file) == (size_t)fsize);
+    fclose(file);
+
+    ttfp_face *face = (ttfp_face*)malloc(ttfp_face_size_of());
+    assert(ttfp_face_init(font_data, fsize, 0, face));
+
+    uint16_t count = ttfp_get_variation_coordinates_count(face);
+    assert(count > 0 && count == ttfp_get_variation_axes_count(face));
+    ttfp_variation_axis axis;
+    assert(ttfp_get_variation_axis(face, 0, &axis));
+    assert(ttfp_set_variation(face, axis.tag, axis.max_value));
+
+    // Read each of them, so that the address sanitizer can check the bounds.
+    const int16_t *coordinates = ttfp_get_variation_coordinates(face);
+    assert(coordinates[0] == 16384);
+    for (uint16_t i = 1; i < count; ++i) {
+        assert(coordinates[i] == 0);
+    }
+
+    free(face);
+    free(font_data);
+}
+
 int main() {
+    test_null_arguments();
+    test_variable_font();
+
     // Read the file first.
     FILE *file = fopen("../benches/fonts/SourceSansPro-Regular.ttf", "rb");
     if (file == NULL) {
@@ -47,7 +99,7 @@ int main() {
     fseek(file, 0, SEEK_SET);
 
     char *font_data = (char*)malloc(fsize + 1);
-    fread(font_data, 1, fsize, file);
+    assert(fread(font_data, 1, fsize, file) == (size_t)fsize);
     fclose(file);
 
     // Test functions.
@@ -90,6 +142,8 @@ int main() {
     assert(ttfp_get_width(face) == 5);
     assert(ttfp_get_x_height(face) == 486);
     assert(ttfp_get_number_of_glyphs(face) == 1974);
+    assert(ttfp_get_variation_axes_count(face) == 0);
+    assert(ttfp_get_variation_coordinates_count(face) == 0);
 
     ttfp_rect g_bbox = ttfp_get_global_bounding_box(face);
     assert(g_bbox.x_min == -454);

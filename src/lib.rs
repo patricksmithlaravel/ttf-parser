@@ -26,8 +26,9 @@ Font parsing starts with a [`Face`].
 - The library must not panic. Any panic considered as a critical bug and should be reported.
 - The library forbids unsafe code.
 - No heap allocations, so crash due to OOM is not possible.
-- All recursive methods have a depth limit.
-- Technically, should use less than 64KiB of stack in worst case scenario.
+- All recursive methods have a depth limit, and the total work per call is limited as well.
+- Needs less than 128KiB of stack in the worst case. Your implementations of [`OutlineBuilder`] and
+  [`colr::Painter`] come on top of that.
 - Most of arithmetic operations are checked.
 - Most of numeric casts are checked.
 */
@@ -41,6 +42,7 @@ Font parsing starts with a [`Face`].
 #![allow(clippy::identity_op)] // we use it for readability
 #![allow(clippy::too_many_arguments)]
 #![allow(clippy::collapsible_else_if)]
+#![allow(clippy::collapsible_if)] // nested checks are easier to match against a spec
 #![allow(clippy::field_reassign_with_default)]
 #![allow(clippy::upper_case_acronyms)]
 #![allow(clippy::bool_assert_comparison)]
@@ -172,8 +174,13 @@ impl From<f32> for NormalizedCoordinate {
     /// Creates a new coordinate.
     ///
     /// The provided number will be clamped to the -1.0..1.0 range.
+    /// A NaN or an infinity produces 0, which is the default value.
     #[inline]
     fn from(n: f32) -> Self {
+        if !n.is_finite() {
+            return NormalizedCoordinate(0);
+        }
+
         NormalizedCoordinate((parser::f32_bound(-1.0, n, 1.0) * 16384.0) as i16)
     }
 }
@@ -1452,10 +1459,11 @@ impl<'a> Face<'a> {
 
     /// Checks that face is marked as *Italic*.
     ///
-    /// Consults `OS/2.fsSelection`'s ITALIC bit (and, for OS/2 version 4+, its
-    /// OBLIQUE bit — see [`Face::style()`]) and `head.macStyle`'s Italic bit
-    /// (bit 1). These are the two italic flags the OpenType spec treats as
-    /// authoritative.
+    /// Consults the ITALIC bit of `OS/2.fsSelection` and the Italic bit of `head.macStyle`. These
+    /// are the two italic flags the OpenType spec treats as authoritative.
+    ///
+    /// An oblique face isn't italic, see [`Face::is_oblique`]. A face that only has a slant angle
+    /// and sets neither of the flags isn't either. Use [`Face::italic_angle`] to detect it.
     #[inline]
     pub fn is_italic(&self) -> bool {
         // `post.italicAngle` is intentionally not consulted: the spec says it
@@ -1605,10 +1613,13 @@ impl<'a> Face<'a> {
 
     /// Returns face's height.
     ///
+    /// This is the difference between the ascender and the descender. It is clamped to the
+    /// `i16` range, which only a malformed font can exceed.
+    ///
     /// This method is affected by variation axes.
     #[inline]
     pub fn height(&self) -> i16 {
-        self.ascender() - self.descender()
+        self.ascender().saturating_sub(self.descender())
     }
 
     /// Returns a horizontal face line gap.
@@ -1711,10 +1722,15 @@ impl<'a> Face<'a> {
 
     /// Returns a vertical face height.
     ///
+    /// Clamped to the `i16` range, just like [`Face::height`].
+    ///
     /// This method is affected by variation axes.
     #[inline]
     pub fn vertical_height(&self) -> Option<i16> {
-        Some(self.vertical_ascender()? - self.vertical_descender()?)
+        Some(
+            self.vertical_ascender()?
+                .saturating_sub(self.vertical_descender()?),
+        )
     }
 
     /// Returns a vertical face line gap.
@@ -2364,6 +2380,9 @@ impl<'a> Face<'a> {
     ///
     /// Since coordinates are stored on the stack, we allow only 64 of them.
     ///
+    /// The value is clamped to the range of the axis. A NaN or an infinity selects the default
+    /// value of the axis.
+    ///
     /// Returns `None` when face is not variable or doesn't have such axis.
     #[cfg(feature = "variable-fonts")]
     pub fn set_variation(&mut self, axis: Tag, value: f32) -> Option<()> {
@@ -2464,7 +2483,10 @@ impl core::fmt::Debug for Face<'_> {
 
 /// Returns the number of fonts stored in a TrueType font collection.
 ///
-/// Returns `None` if a provided data is not a TrueType font collection.
+/// Returns `None` if a provided data is not a TrueType font collection or when the data is too
+/// short to hold an offset for each of the declared fonts. [`Face::parse`] rejects every index
+/// of such a collection. Therefore the returned number is never larger than `data.len() / 4`
+/// and it is fine to loop over all fonts.
 #[inline]
 pub fn fonts_in_collection(data: &[u8]) -> Option<u32> {
     let mut s = Stream::new(data);
@@ -2473,5 +2495,7 @@ pub fn fonts_in_collection(data: &[u8]) -> Option<u32> {
     }
 
     s.skip::<u32>(); // version
-    s.read::<u32>()
+    let number_of_fonts = s.read::<u32>()?;
+    s.read_array32::<Offset32>(number_of_fonts)?;
+    Some(number_of_fonts)
 }

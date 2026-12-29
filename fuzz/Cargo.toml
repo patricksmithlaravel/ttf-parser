@@ -1,0 +1,65 @@
+# See `README.md`. This crate can be built only by `cargo fuzz`.
+[package]
+name = "ttf-parser-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+exclude = ["targets"]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+ttf-parser-fuzz-targets = { path = "targets" }
+
+[[bin]]
+name = "face"
+path = "fuzz_targets/face.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "outline"
+path = "fuzz_targets/outline.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "color"
+path = "fuzz_targets/color.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "layout"
+path = "fuzz_targets/layout.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "aat"
+path = "fuzz_targets/aat.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "variations"
+path = "fuzz_targets/variations.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "capi"
+path = "fuzz_targets/capi.rs"
+test = false
+doc = false
+bench = false

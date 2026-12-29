@@ -28,12 +28,27 @@ enum GlyphVariationDataOffsets<'a> {
     Long(LazyArray16<'a, Offset32>),
 }
 
+/// A point with an explicitly set delta.
+///
+/// Deltas are stored unscaled to keep the size of [`VariationTuple`] small.
 #[derive(Clone, Copy, Default, Debug)]
 struct PointAndDelta {
     x: i16,
     y: i16,
-    x_delta: f32,
-    y_delta: f32,
+    x_delta: i16,
+    y_delta: i16,
+}
+
+impl PointAndDelta {
+    #[inline]
+    fn new(point: glyf::GlyphPoint, delta: (i16, i16)) -> Self {
+        PointAndDelta {
+            x: point.x,
+            y: point.y,
+            x_delta: delta.0,
+            y_delta: delta.1,
+        }
+    }
 }
 
 // This structure will be used by the `VariationTuples` stack buffer,
@@ -42,9 +57,138 @@ struct PointAndDelta {
 struct VariationTuple<'a> {
     set_points: Option<SetPointsIter<'a>>,
     deltas: PackedDeltasIter<'a>,
-    /// The last parsed point with delta in the contour.
-    /// Used during delta resolving.
-    prev_point: Option<PointAndDelta>,
+
+    // The points with deltas that surround the current one. Required to infer its delta.
+    //
+    // Everything is zero when the contour has no points with deltas. Which produces
+    // a zero delta as well, therefore we don't need `Option`s, which would be larger.
+    /// The closest point with a delta before the current one.
+    ///
+    /// Wraps around the contour. So initially, this is the last one in the contour.
+    prev_point: PointAndDelta,
+    /// The closest point with a delta after the current one.
+    ///
+    /// Wraps around the contour, just like `prev_point`.
+    next_point: PointAndDelta,
+    /// The first point with a delta in the current contour.
+    first_point: PointAndDelta,
+}
+
+impl VariationTuple<'_> {
+    /// Returns a delta of the current point and advances to the next one.
+    ///
+    /// `points` starts after `point`. `contour` starts at `point` and is set only when `point`
+    /// is the first one in a contour.
+    ///
+    /// The time is linear in the number of points: a contour is scanned once at its start,
+    /// and then each gap between two points with deltas is scanned once.
+    #[inline]
+    fn next_delta(
+        &mut self,
+        contour: Option<&glyf::GlyphPointsIter>,
+        points: &glyf::GlyphPointsIter,
+        point: glyf::GlyphPoint,
+    ) -> (f32, f32) {
+        // Without point numbers, each point has a delta.
+        let Some(set_points) = self.set_points else {
+            let (x, y) = self.deltas.next().unwrap_or((0, 0));
+            return self.scale(x, y);
+        };
+
+        let mut rest = set_points;
+        let is_set = rest.next() == Some(true);
+        let deltas = self.deltas;
+        let delta = if is_set { self.deltas.next() } else { None };
+        self.set_points = Some(rest);
+
+        if let Some(delta) = delta {
+            let current = PointAndDelta::new(point, delta);
+            if contour.is_some() {
+                self.first_point = current;
+            }
+
+            self.prev_point = current;
+            // Used when there are no points with deltas left in the contour.
+            self.next_point = self.first_point;
+            // There is no need to look for the next one when it's right after this one.
+            if !point.last_point && rest.clone().next() == Some(false) {
+                self.find_next_point(points);
+            }
+
+            return self.scale(delta.0, delta.1);
+        }
+
+        if let Some(contour) = contour {
+            self.find_first_and_last_points(contour, set_points, deltas);
+        }
+
+        let (prev, next) = (self.prev_point, self.next_point);
+        let (prev_x_delta, prev_y_delta) = self.scale(prev.x_delta, prev.y_delta);
+        let (next_x_delta, next_y_delta) = self.scale(next.x_delta, next.y_delta);
+        (
+            infer_delta(prev.x, point.x, next.x, prev_x_delta, next_x_delta),
+            infer_delta(prev.y, point.y, next.y, prev_y_delta, next_y_delta),
+        )
+    }
+
+    #[inline]
+    fn scale(&self, x: i16, y: i16) -> (f32, f32) {
+        (
+            f32::from(x) * self.deltas.scalar,
+            f32::from(y) * self.deltas.scalar,
+        )
+    }
+
+    /// Resolves the surrounding points at the start of a contour.
+    fn find_first_and_last_points(
+        &mut self,
+        contour: &glyf::GlyphPointsIter,
+        set_points: SetPointsIter,
+        mut deltas: PackedDeltasIter,
+    ) {
+        let mut first = None;
+        let mut last = PointAndDelta::default();
+        for (point, is_set) in contour.clone().zip(set_points) {
+            if is_set {
+                match deltas.next() {
+                    Some(delta) => {
+                        last = PointAndDelta::new(point, delta);
+                        first = first.or(Some(last));
+                    }
+                    None => break,
+                }
+            }
+
+            if point.last_point {
+                break;
+            }
+        }
+
+        self.first_point = first.unwrap_or_default();
+        self.next_point = self.first_point;
+        self.prev_point = last;
+    }
+
+    /// Finds the next point with a delta in the current contour.
+    /// Does nothing when there are none left.
+    fn find_next_point(&mut self, points: &glyf::GlyphPointsIter) {
+        let Some(set_points) = self.set_points else {
+            return;
+        };
+
+        for (point, is_set) in points.clone().zip(set_points) {
+            if is_set {
+                if let Some(delta) = self.deltas.clone().next() {
+                    self.next_point = PointAndDelta::new(point, delta);
+                }
+                break;
+            }
+
+            if point.last_point {
+                break;
+            }
+        }
+    }
 }
 
 /// The maximum number of variation tuples stored on the stack.
@@ -59,6 +203,8 @@ const MAX_STACK_TUPLES_LEN: u16 = 32;
 /// This is the only part of the `gvar` algorithm that actually allocates a data.
 /// This is probably unavoidable due to `gvar` structure,
 /// since we have to iterate all tuples in parallel.
+// The size difference is the point: the heap is only used when the stack isn't enough.
+#[allow(clippy::large_enum_variant)]
 enum VariationTuples<'a> {
     Stack {
         headers: [VariationTuple<'a>; MAX_STACK_TUPLES_LEN as usize],
@@ -117,7 +263,6 @@ impl<'a> VariationTuples<'a> {
     }
 
     /// Get the number of tuples stored in the structure.
-    #[cfg_attr(not(feature = "gvar-alloc"), allow(dead_code))]
     fn len(&self) -> u16 {
         match self {
             Self::Stack { len, .. } => *len,
@@ -176,89 +321,44 @@ impl<'a> VariationTuples<'a> {
 
     fn apply(
         &mut self,
-        all_points: glyf::GlyphPointsIter,
-        points: glyf::GlyphPointsIter,
+        contour: Option<&glyf::GlyphPointsIter>,
+        points: &glyf::GlyphPointsIter,
         point: glyf::GlyphPoint,
-    ) -> Option<PointF> {
+    ) -> PointF {
         let mut x = f32::from(point.x);
         let mut y = f32::from(point.y);
 
         for tuple in self.as_mut_slice() {
-            if let Some(ref mut set_points) = tuple.set_points {
-                if set_points.next()? {
-                    if let Some((x_delta, y_delta)) = tuple.deltas.next() {
-                        // Remember the last set point and delta.
-                        tuple.prev_point = Some(PointAndDelta {
-                            x: point.x,
-                            y: point.y,
-                            x_delta,
-                            y_delta,
-                        });
-
-                        x += x_delta;
-                        y += y_delta;
-                    } else {
-                        // If there are no more deltas, we have to resolve them manually.
-                        let set_points = set_points.clone();
-                        let (x_delta, y_delta) = infer_deltas(
-                            tuple,
-                            set_points,
-                            points.clone(),
-                            all_points.clone(),
-                            point,
-                        );
-
-                        x += x_delta;
-                        y += y_delta;
-                    }
-                } else {
-                    // Point is not referenced, so we have to resolve it.
-                    let set_points = set_points.clone();
-                    let (x_delta, y_delta) =
-                        infer_deltas(tuple, set_points, points.clone(), all_points.clone(), point);
-
-                    x += x_delta;
-                    y += y_delta;
-                }
-
-                if point.last_point {
-                    tuple.prev_point = None;
-                }
-            } else {
-                if let Some((x_delta, y_delta)) = tuple.deltas.next() {
-                    x += x_delta;
-                    y += y_delta;
-                }
-            }
+            let (x_delta, y_delta) = tuple.next_delta(contour, points, point);
+            x += x_delta;
+            y += y_delta;
         }
 
-        Some(PointF { x, y })
+        PointF { x, y }
     }
 
-    // This is just like `apply()`, but without `infer_deltas`,
+    // This is just like `apply()`, but without inferring deltas,
     // since we use it only for component points and not a contour.
-    // And since there are no contour and no points, `infer_deltas()` will do nothing.
-    fn apply_null(&mut self) -> Option<PointF> {
+    fn apply_null(&mut self) -> PointF {
         let mut x = 0.0;
         let mut y = 0.0;
 
         for tuple in self.as_mut_slice() {
-            if let Some(ref mut set_points) = tuple.set_points {
-                if set_points.next()? {
-                    if let Some((x_delta, y_delta)) = tuple.deltas.next() {
-                        x += x_delta;
-                        y += y_delta;
-                    }
-                }
-            } else {
+            let is_set = match tuple.set_points {
+                Some(ref mut set_points) => set_points.next() == Some(true),
+                None => true,
+            };
+
+            if is_set {
                 if let Some((x_delta, y_delta)) = tuple.deltas.next() {
+                    let (x_delta, y_delta) = tuple.scale(x_delta, y_delta);
                     x += x_delta;
                     y += y_delta;
                 }
             }
         }
 
-        Some(PointF { x, y })
+        PointF { x, y }
     }
 }
 
@@ -279,9 +379,12 @@ fn parse_variation_tuples<'a>(
     mut main_s: Stream<'a>,
     mut serialized_s: Stream<'a>,
     tuples: &mut VariationTuples<'a>,
+    budget: &mut glyf::Budget,
 ) -> Option<()> {
     // `TupleVariationHeader` has a variable size, so we cannot use a `LazyArray`.
     for _ in 0..count {
+        budget.spend(1 + coordinates.len() as u32)?;
+
         let header = parse_tuple_variation_header(coordinates, shared_tuple_records, &mut main_s)?;
         if !(header.scalar > 0.0) {
             // Serialized data for headers with non-positive scalar should be skipped.
@@ -311,6 +414,9 @@ fn parse_variation_tuples<'a>(
             points_len
         };
 
+        // Shared point numbers are iterated for each tuple, just like the deltas below.
+        budget.spend(u32::from(deltas_count))?;
+
         let deltas = {
             // Use `checked_sub` in case we went over the `serialized_data_len`.
             let left = usize::from(header.serialized_data_len)
@@ -322,7 +428,9 @@ fn parse_variation_tuples<'a>(
         let tuple = VariationTuple {
             set_points: point_numbers.map(SetPointsIter::new),
             deltas,
-            prev_point: None,
+            prev_point: PointAndDelta::default(),
+            next_point: PointAndDelta::default(),
+            first_point: PointAndDelta::default(),
         };
 
         tuples.push(tuple);
@@ -472,6 +580,8 @@ mod packed_points {
         offset: u16,
         state: State,
         points_left: u8,
+        /// Used only by `SetPointsIter`. Stored here, because it fits into the padding.
+        unref_count: u16,
     }
 
     impl<'a> PackedPointsIter<'a> {
@@ -532,6 +642,7 @@ mod packed_points {
                 offset: 0,
                 state: State::Control,
                 points_left: 0,
+                unref_count: 0,
             }))
         }
     }
@@ -583,27 +694,13 @@ mod packed_points {
     // false true false true false false false true
     // This way we can iterate glyph points and point numbers in parallel.
     #[derive(Clone, Copy)]
-    pub struct SetPointsIter<'a> {
-        iter: PackedPointsIter<'a>,
-        unref_count: u16,
-    }
+    pub struct SetPointsIter<'a>(PackedPointsIter<'a>);
 
     impl<'a> SetPointsIter<'a> {
         #[inline]
         pub fn new(mut iter: PackedPointsIter<'a>) -> Self {
-            let unref_count = iter.next().unwrap_or(0);
-            SetPointsIter { iter, unref_count }
-        }
-
-        #[inline]
-        pub fn restart(self) -> Self {
-            let mut iter = self.iter.clone();
-            iter.offset = 0;
-            iter.state = State::Control;
-            iter.points_left = 0;
-
-            let unref_count = iter.next().unwrap_or(0);
-            SetPointsIter { iter, unref_count }
+            iter.unref_count = iter.next().unwrap_or(0);
+            SetPointsIter(iter)
         }
     }
 
@@ -612,16 +709,14 @@ mod packed_points {
 
         #[inline]
         fn next(&mut self) -> Option<Self::Item> {
-            if self.unref_count != 0 {
-                self.unref_count -= 1;
+            let iter = &mut self.0;
+            if iter.unref_count != 0 {
+                iter.unref_count -= 1;
                 return Some(false);
             }
 
-            if let Some(unref_count) = self.iter.next() {
-                self.unref_count = unref_count;
-                if self.unref_count != 0 {
-                    self.unref_count -= 1;
-                }
+            if let Some(unref_count) = iter.next() {
+                iter.unref_count = unref_count.saturating_sub(1);
             }
 
             // Iterator will be returning `Some(true)` after "finished".
@@ -790,16 +885,12 @@ mod packed_points {
                 deltas_are_words: false,
                 run_count: 100,
             }));
-            for _ in 0..100 {
-                data.push(2);
-            }
+            data.extend([2; 100]);
             data.push(gen_control(NewControl {
                 deltas_are_words: false,
                 run_count: 50,
             }));
-            for _ in 0..50 {
-                data.push(2);
-            }
+            data.extend([2; 50]);
             let points_iter = PackedPointsIter::new(&mut Stream::new(&data))
                 .unwrap()
                 .unwrap();
@@ -945,7 +1036,7 @@ mod packed_deltas {
     }
 
     impl RunState {
-        fn next(&mut self, data: &[u8], scalar: f32) -> Option<f32> {
+        fn next(&mut self, data: &[u8]) -> Option<i16> {
             if self.state == State::Control {
                 if usize::from(self.data_offset) == data.len() {
                     return None;
@@ -963,17 +1054,21 @@ mod packed_deltas {
                     State::ShortDelta
                 };
 
-                self.next(data, scalar)
+                self.next(data)
             } else {
-                let mut s = Stream::new_at(data, usize::from(self.data_offset))?;
+                // The offset must be advanced only after a successful read. Then it is never
+                // larger than the data length, which fits into u16. ~keep
+                let offset = usize::from(self.data_offset);
                 let delta = if self.state == State::LongDelta {
+                    let delta = Stream::read_at::<i16>(data, offset)?;
                     self.data_offset += 2;
-                    f32::from(s.read::<i16>()?) * scalar
+                    delta
                 } else if self.state == State::ZeroDelta {
-                    0.0
+                    0
                 } else {
+                    let delta = Stream::read_at::<i8>(data, offset)?;
                     self.data_offset += 1;
-                    f32::from(s.read::<i8>()?) * scalar
+                    i16::from(delta)
                 };
 
                 self.run_deltas_left -= 1;
@@ -995,20 +1090,25 @@ mod packed_deltas {
         x_run: RunState,
         y_run: RunState,
 
-        /// A total number of deltas per axis.
-        ///
-        /// Required only by restart()
-        total_count: u16,
+        /// The number of delta pairs left.
+        left: u16,
 
-        scalar: f32,
+        /// A scale for the deltas.
+        ///
+        /// It isn't applied by this iterator and is only stored here, because it fits into
+        /// the padding, which makes `VariationTuple` smaller.
+        pub scalar: f32,
     }
 
     impl<'a> PackedDeltasIter<'a> {
         /// `count` indicates a number of delta pairs.
         pub fn new(scalar: f32, count: u16, data: &'a [u8]) -> Self {
+            // The variation data length is stored as u16.
+            debug_assert!(data.len() <= usize::from(u16::MAX));
+
             let mut iter = PackedDeltasIter {
                 data,
-                total_count: count,
+                left: count,
                 scalar,
                 ..PackedDeltasIter::default()
             };
@@ -1022,21 +1122,19 @@ mod packed_deltas {
             // So we can't simply split the input data in half
             // and process those chunks separately.
             for _ in 0..count {
-                iter.y_run.next(data, scalar);
+                if iter.y_run.next(data).is_none() {
+                    break;
+                }
             }
 
             iter
         }
 
         #[inline]
-        pub fn restart(self) -> Self {
-            PackedDeltasIter::new(self.scalar, self.total_count, self.data)
-        }
-
-        #[inline]
-        pub fn next(&mut self) -> Option<(f32, f32)> {
-            let x = self.x_run.next(self.data, self.scalar)?;
-            let y = self.y_run.next(self.data, self.scalar)?;
+        pub fn next(&mut self) -> Option<(i16, i16)> {
+            self.left = self.left.checked_sub(1)?;
+            let x = self.x_run.next(self.data)?;
+            let y = self.y_run.next(self.data)?;
             Some((x, y))
         }
     }
@@ -1084,7 +1182,7 @@ mod packed_deltas {
             ];
 
             let mut iter = PackedDeltasIter::new(1.0, 1, &data);
-            assert_eq!(iter.next().unwrap(), (2.0, 3.0));
+            assert_eq!(iter.next().unwrap(), (2, 3));
             assert!(iter.next().is_none());
         }
 
@@ -1104,8 +1202,8 @@ mod packed_deltas {
 
             let mut iter = PackedDeltasIter::new(1.0, 2, &data);
             // Remember that X deltas are defined first.
-            assert_eq!(iter.next().unwrap(), (2.0, 4.0));
-            assert_eq!(iter.next().unwrap(), (3.0, 5.0));
+            assert_eq!(iter.next().unwrap(), (2, 4));
+            assert_eq!(iter.next().unwrap(), (3, 5));
             assert!(iter.next().is_none());
         }
 
@@ -1124,7 +1222,7 @@ mod packed_deltas {
             ];
 
             let mut iter = PackedDeltasIter::new(1.0, 1, &data);
-            assert_eq!(iter.next().unwrap(), (2.0, 3.0));
+            assert_eq!(iter.next().unwrap(), (2, 3));
             assert!(iter.next().is_none());
         }
 
@@ -1137,8 +1235,8 @@ mod packed_deltas {
             })];
 
             let mut iter = PackedDeltasIter::new(1.0, 2, &data);
-            assert_eq!(iter.next().unwrap(), (0.0, 0.0));
-            assert_eq!(iter.next().unwrap(), (0.0, 0.0));
+            assert_eq!(iter.next().unwrap(), (0, 0));
+            assert_eq!(iter.next().unwrap(), (0, 0));
             assert!(iter.next().is_none());
         }
 
@@ -1153,8 +1251,8 @@ mod packed_deltas {
             })];
 
             let mut iter = PackedDeltasIter::new(1.0, 2, &data);
-            assert_eq!(iter.next().unwrap(), (0.0, 0.0));
-            assert_eq!(iter.next().unwrap(), (0.0, 0.0));
+            assert_eq!(iter.next().unwrap(), (0, 0));
+            assert_eq!(iter.next().unwrap(), (0, 0));
             assert!(iter.next().is_none());
         }
 
@@ -1180,14 +1278,14 @@ mod packed_deltas {
 
             let mut iter = PackedDeltasIter::new(1.0, 6, &data);
             // First run.
-            assert_eq!(iter.next().unwrap(), (0.0, 0.0));
+            assert_eq!(iter.next().unwrap(), (0, 0));
             // Second run.
-            assert_eq!(iter.next().unwrap(), (0.0, 0.0));
-            assert_eq!(iter.next().unwrap(), (0.0, 0.0));
+            assert_eq!(iter.next().unwrap(), (0, 0));
+            assert_eq!(iter.next().unwrap(), (0, 0));
             // Third run.
-            assert_eq!(iter.next().unwrap(), (0.0, 0.0));
-            assert_eq!(iter.next().unwrap(), (0.0, 0.0));
-            assert_eq!(iter.next().unwrap(), (0.0, 0.0));
+            assert_eq!(iter.next().unwrap(), (0, 0));
+            assert_eq!(iter.next().unwrap(), (0, 0));
+            assert_eq!(iter.next().unwrap(), (0, 0));
             assert!(iter.next().is_none());
         }
 
@@ -1209,8 +1307,8 @@ mod packed_deltas {
             ];
 
             let mut iter = PackedDeltasIter::new(1.0, 2, &data);
-            assert_eq!(iter.next().unwrap(), (0.0, 2.0));
-            assert_eq!(iter.next().unwrap(), (0.0, 3.0));
+            assert_eq!(iter.next().unwrap(), (0, 2));
+            assert_eq!(iter.next().unwrap(), (0, 3));
             assert!(iter.next().is_none());
         }
 
@@ -1363,7 +1461,7 @@ mod packed_deltas {
             // And it should not happen in a well-formed font anyway.
             // So as long as it doesn't panic - we are fine.
             let mut iter = PackedDeltasIter::new(1.0, 4, &data);
-            assert_eq!(iter.next().unwrap(), (2.0, 7.0));
+            assert_eq!(iter.next().unwrap(), (2, 7));
             assert!(iter.next().is_none());
         }
 
@@ -1395,26 +1493,9 @@ mod packed_deltas {
             ];
 
             let mut iter = PackedDeltasIter::new(1.0, 3, &data);
-            assert_eq!(iter.next().unwrap(), (2.0, 5.0));
-            assert_eq!(iter.next().unwrap(), (3.0, 6.0));
-            assert_eq!(iter.next().unwrap(), (4.0, 0.0));
-            assert!(iter.next().is_none());
-        }
-
-        #[test]
-        fn non_default_scalar() {
-            let data = vec![
-                gen_control(NewControl {
-                    deltas_are_zero: false,
-                    deltas_are_words: false,
-                    run_count: 2,
-                }),
-                2,
-                3,
-            ];
-
-            let mut iter = PackedDeltasIter::new(0.5, 1, &data);
-            assert_eq!(iter.next().unwrap(), (1.0, 1.5));
+            assert_eq!(iter.next().unwrap(), (2, 5));
+            assert_eq!(iter.next().unwrap(), (3, 6));
+            assert_eq!(iter.next().unwrap(), (4, 0));
             assert!(iter.next().is_none());
         }
 
@@ -1423,174 +1504,48 @@ mod packed_deltas {
             let data = vec![0xFF; 0xFFFF];
             let mut iter = PackedDeltasIter::new(1.0, 0xFFFF, &data);
             // As long as it doesn't panic - we are fine.
-            assert_eq!(iter.next().unwrap(), (0.0, 0.0));
+            assert_eq!(iter.next().unwrap(), (0, 0));
+        }
+
+        #[test]
+        fn control_at_the_end_of_max_size_data() {
+            // 508 runs of 64 long deltas, a short one and a control without a delta.
+            let mut data = vec![];
+            for _ in 0..508 {
+                data.push(0x40 | 63);
+                data.extend([0; 128]);
+            }
+            data.extend([0, 0, 0]);
+            assert_eq!(data.len(), 0xFFFF);
+
+            // Reading a delta past the end must not advance the offset, since it would overflow.
+            let mut iter = PackedDeltasIter::new(1.0, 40000, &data);
+            for _ in 0..3 {
+                assert!(iter.next().is_none());
+            }
+        }
+
+        #[test]
+        fn trailing_data_is_ignored() {
+            // Two deltas for one pair, followed by unrelated ones.
+            let data = vec![3, 1, 2, 3, 4];
+            let mut iter = PackedDeltasIter::new(1.0, 1, &data);
+            assert_eq!(iter.next().unwrap(), (1, 2));
+            assert!(iter.next().is_none());
         }
     }
 }
 
 use packed_deltas::PackedDeltasIter;
 
-/// Infer unreferenced deltas.
+/// Infers a delta of an unreferenced point.
 ///
 /// A font can define deltas only for specific points, to reduce the file size.
 /// In this case, we have to infer undefined/unreferenced deltas manually,
-/// depending on the context.
-///
-/// This is already a pretty complex task, since deltas should be resolved
-/// only inside the current contour (do not confuse with component).
-/// And during resolving we can actually wrap around the contour.
-/// So if there is no deltas after the current one, we have to use
-/// the first delta of the current contour instead.
-/// Same goes for the previous delta. If there are no deltas
-/// before the current one, we have to use the last one in the current contour.
-///
-/// And in case of `ttf-parser` everything is becoming even more complex,
-/// since we don't actually have a list of points and deltas, only iterators.
-/// Because of `ttf-parser`'s allocation free policy.
-/// Which makes the code even more complicated.
+/// using the closest points with deltas on both sides in the same contour
+/// (do not confuse with component).
 ///
 /// https://docs.microsoft.com/en-us/typography/opentype/spec/gvar#inferred-deltas-for-un-referenced-point-numbers
-fn infer_deltas(
-    tuple: &VariationTuple,
-    points_set: SetPointsIter,
-    // A points iterator that starts after the current point.
-    points: glyf::GlyphPointsIter,
-    // A points iterator that starts from the first point in the glyph.
-    all_points: glyf::GlyphPointsIter,
-    curr_point: glyf::GlyphPoint,
-) -> (f32, f32) {
-    let mut current_contour = points.current_contour();
-    if curr_point.last_point && current_contour != 0 {
-        // When we parsed the last point of a contour,
-        // an iterator had switched to the next contour.
-        // So we have to move to the previous one.
-        current_contour -= 1;
-    }
-
-    let prev_point = if let Some(prev_point) = tuple.prev_point {
-        // If a contour already had a delta - just use it.
-        prev_point
-    } else {
-        // If not, find the last point with delta in the current contour.
-        let mut last_point = None;
-        let mut deltas = tuple.deltas.clone();
-        for (point, is_set) in points.clone().zip(points_set.clone()) {
-            if is_set {
-                if let Some((x_delta, y_delta)) = deltas.next() {
-                    last_point = Some(PointAndDelta {
-                        x: point.x,
-                        y: point.y,
-                        x_delta,
-                        y_delta,
-                    });
-                }
-            }
-
-            if point.last_point {
-                break;
-            }
-        }
-
-        // If there is no last point, there are no deltas.
-        match last_point {
-            Some(p) => p,
-            None => return (0.0, 0.0),
-        }
-    };
-
-    let mut next_point = None;
-    if !curr_point.last_point {
-        // If the current point is not the last one in the contour,
-        // find the first set delta in the current contour.
-        let mut deltas = tuple.deltas.clone();
-        for (point, is_set) in points.clone().zip(points_set.clone()) {
-            if is_set {
-                if let Some((x_delta, y_delta)) = deltas.next() {
-                    next_point = Some(PointAndDelta {
-                        x: point.x,
-                        y: point.y,
-                        x_delta,
-                        y_delta,
-                    });
-                }
-
-                break;
-            }
-
-            if point.last_point {
-                break;
-            }
-        }
-    }
-
-    if next_point.is_none() {
-        // If there were no deltas after the current point,
-        // restart from the start of the contour.
-        //
-        // This is probably the most expensive branch,
-        // but nothing we can do about it since `glyf`/`gvar` data structure
-        // doesn't allow implementing a reverse iterator.
-        // So we have to parse everything once again.
-
-        let mut all_points = all_points.clone();
-        let mut deltas = tuple.deltas.clone().restart();
-        let mut points_set = points_set.clone().restart();
-
-        let mut contour = 0;
-        while let (Some(point), Some(is_set)) = (all_points.next(), points_set.next()) {
-            // First, we have to skip already processed contours.
-            if contour != current_contour {
-                if is_set {
-                    let _ = deltas.next();
-                }
-
-                contour = all_points.current_contour();
-                continue;
-            }
-
-            if is_set {
-                let (x_delta, y_delta) = deltas.next().unwrap_or((0.0, 0.0));
-                next_point = Some(PointAndDelta {
-                    x: point.x,
-                    y: point.y,
-                    x_delta,
-                    y_delta,
-                });
-
-                break;
-            }
-
-            if point.last_point {
-                break;
-            }
-        }
-    }
-
-    // If there is no next point, there are no deltas.
-    let next_point = match next_point {
-        Some(p) => p,
-        None => return (0.0, 0.0),
-    };
-
-    let dx = infer_delta(
-        prev_point.x,
-        curr_point.x,
-        next_point.x,
-        prev_point.x_delta,
-        next_point.x_delta,
-    );
-
-    let dy = infer_delta(
-        prev_point.y,
-        curr_point.y,
-        next_point.y,
-        prev_point.y_delta,
-        next_point.y_delta,
-    );
-
-    (dx, dy)
-}
-
 fn infer_delta(
     prev_point: i16,
     target_point: i16,
@@ -1685,13 +1640,14 @@ impl<'a> Table<'a> {
         })
     }
 
-    #[inline]
+    #[inline(never)]
     fn parse_variation_data(
         &self,
         glyph_id: GlyphId,
         coordinates: &[NormalizedCoordinate],
         points_len: u16,
         tuples: &mut VariationTuples<'a>,
+        budget: &mut glyf::Budget,
     ) -> Option<()> {
         tuples.clear();
 
@@ -1722,12 +1678,15 @@ impl<'a> Table<'a> {
         }
 
         let data = self.glyphs_variation_data.get(start..end)?;
+        // A composite glyph can refer to the same variation data over and over again.
+        budget.spend(u32::try_from(data.len()).ok()?)?;
         parse_variation_data(
             coordinates,
             &self.shared_tuple_records,
             points_len,
             data,
             tuples,
+            budget,
         )
     }
 
@@ -1741,7 +1700,7 @@ impl<'a> Table<'a> {
     ) -> Option<Rect> {
         let mut b = glyf::Builder::new(Transform::default(), RectF::new(), builder);
         let glyph_data = glyf_table.get(glyph_id)?;
-        let mut budget = glyf::MAX_COMPONENT_VISITS;
+        let mut budget = glyf::Budget::new();
         outline_var_impl(
             glyf_table,
             self,
@@ -1752,6 +1711,12 @@ impl<'a> Table<'a> {
             &mut budget,
             &mut b,
         );
+        // Unlike other errors, which leave us with everything that was outlined before them,
+        // this one means that the outline was cut off at an arbitrary point. ~keep
+        if budget.is_exceeded() {
+            return None;
+        }
+
         b.bbox.to_rect()
     }
 
@@ -1763,18 +1728,26 @@ impl<'a> Table<'a> {
     ) -> Option<PhantomPoints> {
         let outline_points = glyf_table.outline_points(glyph_id);
         let mut tuples = VariationTuples::default();
-        self.parse_variation_data(glyph_id, coordinates, outline_points, &mut tuples)?;
+        let mut budget = glyf::Budget::new();
+        self.parse_variation_data(
+            glyph_id,
+            coordinates,
+            outline_points,
+            &mut tuples,
+            &mut budget,
+        )?;
 
         // Skip all outline deltas.
+        budget.spend(u32::from(outline_points).saturating_mul(u32::from(tuples.len())))?;
         for _ in 0..outline_points {
-            tuples.apply_null()?;
+            tuples.apply_null();
         }
 
         Some(PhantomPoints {
-            left: tuples.apply_null()?,
-            right: tuples.apply_null()?,
-            top: tuples.apply_null()?,
-            bottom: tuples.apply_null()?,
+            left: tuples.apply_null(),
+            right: tuples.apply_null(),
+            top: tuples.apply_null(),
+            bottom: tuples.apply_null(),
         })
     }
 }
@@ -1785,6 +1758,40 @@ impl core::fmt::Debug for Table<'_> {
     }
 }
 
+// Isn't recursive. Must not be inlined, because then the frame of `outline_var_impl`, which is
+// multiplied by the depth of a composite glyph, would become larger. ~keep
+#[inline(never)]
+fn outline_simple_glyph(
+    data: &[u8],
+    number_of_contours: NonZeroU16,
+    gvar_table: &Table,
+    glyph_id: GlyphId,
+    coordinates: &[NormalizedCoordinate],
+    budget: &mut glyf::Budget,
+    builder: &mut glyf::Builder,
+) -> Option<()> {
+    let mut tuples = VariationTuples::default();
+
+    let mut glyph_points = glyf::parse_simple_outline(data, number_of_contours)?;
+    let points_len = glyph_points.points_left;
+    gvar_table.parse_variation_data(glyph_id, coordinates, points_len, &mut tuples, budget)?;
+    budget.spend(u32::from(points_len).saturating_mul(1 + u32::from(tuples.len())))?;
+
+    let mut is_first_point = true;
+    loop {
+        let contour = is_first_point.then(|| glyph_points.clone());
+        let Some(point) = glyph_points.next() else {
+            break;
+        };
+        is_first_point = point.last_point;
+
+        let p = tuples.apply(contour.as_ref(), &glyph_points, point);
+        builder.push_point(p.x, p.y, point.on_curve_point, point.last_point);
+    }
+
+    Some(())
+}
+
 #[allow(clippy::comparison_chain)]
 fn outline_var_impl(
     glyf_table: glyf::Table,
@@ -1793,14 +1800,14 @@ fn outline_var_impl(
     data: &[u8],
     coordinates: &[NormalizedCoordinate],
     depth: u8,
-    budget: &mut u32,
+    budget: &mut glyf::Budget,
     builder: &mut glyf::Builder,
 ) -> Option<()> {
     if depth >= glyf::MAX_COMPONENTS {
         return None;
     }
 
-    *budget = budget.checked_sub(1)?;
+    budget.visit()?;
 
     let mut s = Stream::new(data);
     let number_of_contours = s.read::<i16>()?;
@@ -1812,25 +1819,19 @@ fn outline_var_impl(
     // Instead, we have to manually calculate outline's bbox.
     s.advance(8);
 
-    // TODO: This is the most expensive part. Find a way to allocate it only once.
-    // `VariationTuples` is a very large struct, so allocate it once.
-    let mut tuples = VariationTuples::default();
-
     if number_of_contours > 0 {
         // Simple glyph.
 
         let number_of_contours = NonZeroU16::new(number_of_contours as u16)?;
-        let mut glyph_points = glyf::parse_simple_outline(s.tail()?, number_of_contours)?;
-        let all_glyph_points = glyph_points.clone();
-        let points_len = glyph_points.points_left;
-        gvar_table.parse_variation_data(glyph_id, coordinates, points_len, &mut tuples)?;
-
-        while let Some(point) = glyph_points.next() {
-            let p = tuples.apply(all_glyph_points.clone(), glyph_points.clone(), point)?;
-            builder.push_point(p.x, p.y, point.on_curve_point, point.last_point);
-        }
-
-        Some(())
+        outline_simple_glyph(
+            s.tail()?,
+            number_of_contours,
+            gvar_table,
+            glyph_id,
+            coordinates,
+            budget,
+            builder,
+        )
     } else if number_of_contours < 0 {
         // Composite glyph.
 
@@ -1843,11 +1844,21 @@ fn outline_var_impl(
         // https://docs.microsoft.com/en-us/typography/opentype/spec/gvar#point-numbers-and-processing-for-composite-glyphs
 
         let components = glyf::CompositeGlyphIter::new(s.tail()?);
-        let components_count = components.clone().count() as u16;
-        gvar_table.parse_variation_data(glyph_id, coordinates, components_count, &mut tuples)?;
+        // TODO: This is the most expensive part. Find a way to allocate it only once.
+        // `VariationTuples` is a very large struct, so allocate it once.
+        let mut tuples = VariationTuples::default();
+        let components_count = u16::try_from(components.clone().count()).ok()?;
+        gvar_table.parse_variation_data(
+            glyph_id,
+            coordinates,
+            components_count,
+            &mut tuples,
+            budget,
+        )?;
+        budget.spend(u32::from(components_count).saturating_mul(1 + u32::from(tuples.len())))?;
 
         for component in components {
-            let t = tuples.apply_null()?;
+            let t = tuples.apply_null();
 
             let mut transform = builder.transform;
 
@@ -1891,6 +1902,7 @@ fn parse_variation_data<'a>(
     points_len: u16,
     data: &'a [u8],
     tuples: &mut VariationTuples<'a>,
+    budget: &mut glyf::Budget,
 ) -> Option<()> {
     const SHARED_POINT_NUMBERS_FLAG: u16 = 0x8000;
     const COUNT_MASK: u16 = 0x0FFF;
@@ -1938,6 +1950,7 @@ fn parse_variation_data<'a>(
         main_stream,
         serialized_stream,
         tuples,
+        budget,
     )
 }
 

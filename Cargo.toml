@@ -1,6 +1,6 @@
 [package]
 name = "ttf-parser"
-version = "0.25.1"
+version = "0.25.2"
 authors = [
   "Caleb Maclennan <caleb@alerque.com>",
   "Laurenz Stampfl <laurenz.stampfl@gmail.com>",
@@ -11,12 +11,13 @@ keywords = ["ttf", "truetype", "opentype"]
 categories = ["parser-implementations"]
 license = "MIT OR Apache-2.0"
 description = "A high-level, safe, zero-allocation font parser for TrueType, OpenType, and AAT."
-repository = "https://github.com/harfbuzz/ttf-parser"
-documentation = "https://docs.rs/ttf-parser/"
+repository = "https://github.com/patricksmithlaravel/ttf-parser"
 readme = "README.md"
 edition = "2024"
 rust-version = "1.88.0"
-exclude = ["benches/", "tests/", "testing-tools/", "examples/", "meson.build"]
+# `benches` is a separate crate. Its files don't build as a part of this one.
+autobenches = false
+exclude = ["benches/", "tests/", "fuzz/", "testing-tools/", "examples/", "meson.build"]
 
 [dependencies]
 core_maths = { version = "0.1.1", optional = true } # only for no_std builds

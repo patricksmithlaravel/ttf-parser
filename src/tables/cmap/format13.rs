@@ -2,7 +2,7 @@
 
 use core::convert::TryFrom;
 
-use super::format12::SequentialMapGroup;
+use super::format12::{SequentialMapGroup, group_codepoints};
 use crate::GlyphId;
 use crate::parser::{LazyArray32, Stream};
 
@@ -39,12 +39,10 @@ impl<'a> Subtable13<'a> {
     }
 
     /// Calls `f` for each codepoint defined in this table.
-    pub fn codepoints(&self, mut f: impl FnMut(u32)) {
-        for group in self.groups {
-            for code_point in group.start_char_code..=group.end_char_code {
-                f(code_point);
-            }
-        }
+    ///
+    /// Values above 0x10FFFF are skipped and `f` is called at most 0x110000 times.
+    pub fn codepoints(&self, f: impl FnMut(u32)) {
+        group_codepoints(self.groups).for_each(f)
     }
 }
 

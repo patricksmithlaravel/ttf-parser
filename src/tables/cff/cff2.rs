@@ -10,7 +10,9 @@ use super::argstack::ArgumentsStack;
 use super::charstring::CharStringParser;
 use super::dict::DictionaryParser;
 use super::index::{Index, parse_index};
-use super::{Builder, CFFError, calc_subroutine_bias, conv_subroutine_index};
+use super::{
+    Builder, CFFError, MAX_CHAR_STRING_ITEMS, calc_subroutine_bias, conv_subroutine_index,
+};
 use crate::parser::{NumFrom, Stream, TryNumFrom};
 use crate::var_store::*;
 use crate::{GlyphId, NormalizedCoordinate, OutlineBuilder, Rect, RectF};
@@ -29,9 +31,8 @@ const MAX_ARGUMENTS_STACK_LEN: usize = 513;
 // magnitude on attacker-controlled fonts. So we additionally bound the *total*
 // number of subroutine invocations per glyph. Measured across a 372-font corpus, no
 // real glyph exceeds ~512 invocations, so this leaves 8x headroom while turning the
-// exponential blowup into a linear one. The cap bounds the call count and not the work
-// per call, so keeping it tight matters: every factor of slack is work an attacker can
-// still buy by pointing the calls at one large subroutine.
+// exponential blowup into a linear one. The work per call is bounded separately by
+// `MAX_CHAR_STRING_ITEMS`.
 const MAX_SUBROUTINE_CALLS: u32 = 4_096;
 
 const TWO_BYTE_OPERATOR_MARK: u8 = 12;
@@ -223,6 +224,8 @@ struct CharStringParserContext<'a> {
     /// Total number of local/global subroutine invocations for this glyph.
     /// Bounded by `MAX_SUBROUTINE_CALLS` to prevent work amplification.
     subr_calls: u32,
+    /// The number of charstring items that can still be processed.
+    items_left: u32,
 }
 
 impl CharStringParserContext<'_> {
@@ -278,6 +281,7 @@ fn parse_char_string(
         had_blend: false,
         stems_len: 0,
         subr_calls: 0,
+        items_left: MAX_CHAR_STRING_ITEMS,
     };
 
     let mut inner_builder = Builder {
@@ -301,7 +305,12 @@ fn parse_char_string(
         width_only: false,
     };
     _parse_char_string(&mut ctx, data, 0, &mut parser)?;
-    // let _ = _parse_char_string(&mut ctx, data, 0.0, 0.0, &mut stack, 0, &mut inner_builder)?;
+
+    // CFF2 has no `endchar`, so the end of a charstring implicitly closes the last contour.
+    // `is_first_move_to` is only reset by an actual contour. ~keep
+    if !parser.is_first_move_to {
+        parser.builder.close();
+    }
 
     let bbox = parser.builder.bbox;
 
@@ -321,6 +330,11 @@ fn _parse_char_string(
 ) -> Result<(), CFFError> {
     let mut s = Stream::new(char_string);
     while !s.at_end() {
+        ctx.items_left = ctx
+            .items_left
+            .checked_sub(1)
+            .ok_or(CFFError::SubroutineCallLimitReached)?;
+
         let op = s.read::<u8>().ok_or(CFFError::ReadOutOfBounds)?;
         match op {
             0 | 2 | 9 | 11 | 13 | 14 | 17 => {
@@ -569,10 +583,18 @@ impl<'a> Table<'a> {
         // TODO: simplify
         if let Some(offset) = top_dict.font_dict_index_offset {
             let mut s = Stream::new_at(data, offset)?;
+            // Any number of Font DICTs in a malformed table can refer to the same large Private
+            // DICT, and scanning it each time would take quadratic time. Private DICTs that do
+            // not overlap cannot be larger than the table in total. ~keep
+            let mut bytes_left = data.len();
             'outer: for font_dict_data in parse_index::<u32>(&mut s)? {
                 if let Some(private_dict_range) = parse_font_dict(font_dict_data) {
                     // 'Private DICT size and offset, from start of the CFF2 table.'
                     let private_dict_data = data.get(private_dict_range.clone())?;
+                    bytes_left = match bytes_left.checked_sub(private_dict_data.len()) {
+                        Some(left) => left,
+                        None => break 'outer,
+                    };
                     if let Some(subroutines_offset) = parse_private_dict(private_dict_data) {
                         // 'The local subroutines offset is relative to the beginning
                         // of the Private DICT data.'

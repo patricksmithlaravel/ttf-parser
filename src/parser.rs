@@ -128,7 +128,6 @@ impl F2DOT14 {
         f32::from(self.0) / 16384.0
     }
 
-    #[cfg(feature = "variable-fonts")]
     #[inline]
     pub fn apply_float_delta(&self, delta: f32) -> f32 {
         self.to_f32() + (delta as f64 * (1.0 / 16384.0)) as f32
@@ -159,7 +158,6 @@ impl FromData for Fixed {
 }
 
 impl Fixed {
-    #[cfg(feature = "variable-fonts")]
     #[inline]
     pub(crate) fn apply_float_delta(&self, delta: f32) -> f32 {
         self.0 + (delta as f64 * (1.0 / 65536.0)) as f32
@@ -412,7 +410,13 @@ impl<'a, T: FromData> Iterator for LazyArrayIter16<'a, T> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        self.index += 1; // TODO: check
+        // Do not advance past the end. An index that keeps growing overflows on a full-size
+        // array, which makes the iterator start over after it has returned `None`. ~keep
+        if self.index >= self.data.len() {
+            return None;
+        }
+
+        self.index += 1;
         self.data.get(self.index - 1)
     }
 
@@ -552,7 +556,13 @@ impl<'a, T: FromData> Iterator for LazyArrayIter32<'a, T> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        self.index += 1; // TODO: check
+        // Do not advance past the end. An index that keeps growing overflows on a full-size
+        // array, which makes the iterator start over after it has returned `None`. ~keep
+        if self.index >= self.data.len() {
+            return None;
+        }
+
+        self.index += 1;
         self.data.get(self.index - 1)
     }
 
@@ -733,7 +743,9 @@ impl<'a> Stream<'a> {
     /// Doesn't check bounds.
     #[inline]
     pub fn advance(&mut self, len: usize) {
-        self.offset += len;
+        // Saturating, because the sum can overflow on a 32-bit target. A stream at such an offset
+        // behaves like any other one that is past the end of the data: nothing can be read. ~keep
+        self.offset = self.offset.saturating_add(len);
     }
 
     /// Advances by the specified `len` and checks for bounds.
@@ -761,7 +773,8 @@ impl<'a> Stream<'a> {
     /// Parses the type from the steam at offset.
     #[inline]
     pub fn read_at<T: FromData>(data: &[u8], offset: usize) -> Option<T> {
-        data.get(offset..offset + T::SIZE).and_then(T::parse)
+        data.get(offset..offset.checked_add(T::SIZE)?)
+            .and_then(T::parse)
     }
 
     /// Reads N bytes from the stream.
@@ -928,10 +941,6 @@ pub fn i16_bound(min: i16, val: i16, max: i16) -> i16 {
 
 #[inline]
 pub fn f32_bound(min: f32, val: f32, max: f32) -> f32 {
-    debug_assert!(min.is_finite());
-    debug_assert!(val.is_finite());
-    debug_assert!(max.is_finite());
-
     if val > max {
         return max;
     } else if val < min {

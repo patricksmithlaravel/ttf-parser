@@ -49,6 +49,10 @@ impl VariationAxis {
         // Based on
         // https://docs.microsoft.com/en-us/typography/opentype/spec/avar#overview
 
+        if !v.is_finite() {
+            return NormalizedCoordinate::default();
+        }
+
         v = f32_bound(self.min_value, v, self.max_value);
         if v == self.def_value {
             v = 0.0;

@@ -94,8 +94,11 @@ impl<'a> Device<'a> {
             1..=3 => {
                 let start_size = first;
                 let end_size = second;
-                let count = (1 + (end_size - start_size)) >> (4 - format);
-                let delta_values = s.read_array16(count)?;
+                // One 2, 4 or 8 bit delta per size, packed into words. The last word can be
+                // incomplete, so the number of words must be rounded up. ~keep
+                let sizes = u32::from(end_size.checked_sub(start_size)?) + 1;
+                let count = sizes.div_ceil(1 << (4 - format));
+                let delta_values = s.read_array16(u16::try_from(count).ok()?)?;
                 Some(Self::Hinting(HintingDevice {
                     start_size,
                     end_size,
@@ -332,19 +335,23 @@ impl<'a> SingleAdjustment<'a> {
 /// A [`ValueRecord`] pairs set used by [`PairAdjustment`].
 #[derive(Clone, Copy)]
 pub struct PairSet<'a> {
+    // Device offsets in ValueRecords are from the beginning of the PairSet table. Unlike in
+    // SinglePos and PairPosFormat2, where they are from the beginning of the subtable. ~keep
+    table_data: &'a [u8],
     data: &'a [u8],
     flags: (ValueFormatFlags, ValueFormatFlags),
     record_len: u8,
 }
 
 impl<'a> PairSet<'a> {
-    fn parse(data: &'a [u8], flags: (ValueFormatFlags, ValueFormatFlags)) -> Option<Self> {
-        let mut s = Stream::new(data);
+    fn parse(table_data: &'a [u8], flags: (ValueFormatFlags, ValueFormatFlags)) -> Option<Self> {
+        let mut s = Stream::new(table_data);
         let count = s.read::<u16>()?;
         // Max len is 34, so u8 is just enough.
         let record_len = (GlyphId::SIZE + flags.0.size() + flags.1.size()) as u8;
         let data = s.read_bytes(usize::from(count) * usize::from(record_len))?;
         Some(Self {
+            table_data,
             data,
             flags,
             record_len,
@@ -399,8 +406,8 @@ impl<'a> PairSet<'a> {
         let mut s = Stream::new(record_data);
         s.skip::<GlyphId>();
         Some((
-            ValueRecord::parse(self.data, &mut s, self.flags.0)?,
-            ValueRecord::parse(self.data, &mut s, self.flags.1)?,
+            ValueRecord::parse(self.table_data, &mut s, self.flags.0)?,
+            ValueRecord::parse(self.table_data, &mut s, self.flags.1)?,
         ))
     }
 }
@@ -484,7 +491,7 @@ impl<'a> ClassMatrix<'a> {
         let count = usize::num_from(u32::from(counts.0) * u32::from(counts.1));
         // Max len is 32, so u8 is just enough.
         let record_len = (flags.0.size() + flags.1.size()) as u8;
-        let matrix = s.read_bytes(count * usize::from(record_len))?;
+        let matrix = s.read_bytes(count.checked_mul(usize::from(record_len))?)?;
         Some(Self {
             table_data,
             matrix,

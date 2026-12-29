@@ -2,6 +2,10 @@
  * @file ttfparser.h
  *
  * A C API for the Rust's ttf-parser library.
+ *
+ * Functions can be called with a NULL face or a NULL output pointer. Then they do nothing and
+ * return the same value as for a font without the requested data. All other pointers to faces must
+ * be initialized by #ttfp_face_init and all other output pointers must be writable and aligned.
  */
 
 #ifndef TTFP_H
@@ -12,8 +16,8 @@
 
 #define TTFP_MAJOR_VERSION 0
 #define TTFP_MINOR_VERSION 25
-#define TTFP_PATCH_VERSION 0
-#define TTFP_VERSION "0.25.0"
+#define TTFP_PATCH_VERSION 2
+#define TTFP_VERSION "0.25.2"
 
 /**
  * @brief A glyph image format.
@@ -250,11 +254,14 @@ int32_t ttfp_fonts_in_collection(const char *data, uintptr_t len);
  * #ttfp_face doesn't use heap internally, so we can simply `free()` it without
  * a dedicated `ttfp_face_deinit` function.
  *
+ * The memory must be aligned for the largest scalar type, just like the one
+ * returned by `malloc`. A plain `char` array on the stack is not.
+ *
  * @param data A font binary data. Must outlive the #ttfp_face.
  * @param len Size of the font data.
  * @param index The font face index in a collection (typically *.ttc). 0 should be used for basic fonts.
  * @param face A pointer to a #ttfp_face object.
- * @return `true` on success.
+ * @return `true` on success. `false` when the font is malformed or `face` is not aligned.
  */
 bool ttfp_face_init(const char *data, uintptr_t len, uint32_t index, void *face);
 
@@ -299,7 +306,7 @@ bool ttfp_is_regular(const ttfp_face *face);
 /**
  * @brief Checks that face is marked as *Italic*.
  *
- * @return `false` when OS/2 table is not present.
+ * Uses the flags of the OS/2 and `head` tables.
  */
 bool ttfp_is_italic(const ttfp_face *face);
 
@@ -586,7 +593,7 @@ int16_t ttfp_get_glyph_y_origin(const ttfp_face *face, uint16_t glyph_id);
  *
  * A glyph name cannot be larger than 255 bytes + 1 byte for '\0'.
  *
- * @param name A char buffer larger than 256 bytes.
+ * @param name A char buffer of at least 256 bytes.
  * @return `true` on success.
  */
 bool ttfp_get_glyph_name(const ttfp_face *face, uint16_t glyph_id, char *name);
@@ -598,6 +605,8 @@ bool ttfp_get_glyph_name(const ttfp_face *face, uint16_t glyph_id, char *name);
  * `OutlineBuilder` will emit segments even when outline is partially malformed.
  * You must check #ttfp_outline_glyph() result before using
  * #ttfp_outline_builder 's output.
+ *
+ * The builder's functions must return normally: no C++ exceptions and no `longjmp`.
  *
  * `glyf`, `gvar`, `CFF` and `CFF2` tables are supported.
  *
@@ -675,6 +684,9 @@ bool ttfp_get_glyph_svg_image(const ttfp_face *face,
 #if defined(TTFP_VARIABLE_FONTS)
 /**
  * @brief Returns the amount of variation axes.
+ *
+ * This is not the size of the #ttfp_get_variation_coordinates array.
+ * Use #ttfp_get_variation_coordinates_count for that.
  */
 uint16_t ttfp_get_variation_axes_count(const ttfp_face *face);
 #endif
@@ -703,9 +715,12 @@ bool ttfp_get_variation_axis_by_tag(const ttfp_face *face, ttfp_tag tag, ttfp_va
  *
  * This function is reentrant.
  *
- * Since coordinates are stored on the stack, we allow only 32 of them.
+ * Since coordinates are stored on the stack, we allow only 64 of them.
+ * A face with more axes cannot be varied and this function always fails.
  *
- * @return `false` when face is not variable or doesn't have such axis.
+ * The value is clamped to the range of the axis. A NaN or an infinity selects the default one.
+ *
+ * @return `false` when face is not variable, doesn't have such axis or has too many of them.
  */
 bool ttfp_set_variation(ttfp_face *face, ttfp_tag axis, float value);
 #endif
@@ -714,9 +729,29 @@ bool ttfp_set_variation(ttfp_face *face, ttfp_tag axis, float value);
 /**
  * @brief Returns the current normalized variation coordinates.
  *
- * Values represented as f2.16
+ * Values are represented as f2.14, in the same order as the axes.
+ *
+ * The array has #ttfp_get_variation_coordinates_count elements. Do not use
+ * #ttfp_get_variation_axes_count for this: a face can have more axes than coordinates.
+ *
+ * The pointer is valid for as long as the face is. The values are updated
+ * by #ttfp_set_variation.
+ *
+ * @return A pointer to the first coordinate. Must not be dereferenced when there are none.
  */
 const int16_t *ttfp_get_variation_coordinates(const ttfp_face *face);
+#endif
+
+#if defined(TTFP_VARIABLE_FONTS)
+/**
+ * @brief Returns the number of elements in the #ttfp_get_variation_coordinates array.
+ *
+ * It isn't always the same as #ttfp_get_variation_axes_count: at most 64 coordinates are stored,
+ * while a font can have any number of axes.
+ *
+ * @return 0 when face is not variable.
+ */
+uint16_t ttfp_get_variation_coordinates_count(const ttfp_face *face);
 #endif
 
 #if defined(TTFP_VARIABLE_FONTS)

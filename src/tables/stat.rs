@@ -47,7 +47,10 @@ impl<'a> Iterator for AxisValueSubtables<'a> {
 
         let mut s = Stream::new_at(
             self.data.tail()?,
-            self.offsets.get(self.index)?.to_usize() + self.start.to_usize(),
+            self.offsets
+                .get(self.index)?
+                .to_usize()
+                .checked_add(self.start.to_usize())?,
         )?;
         self.index += 1;
 

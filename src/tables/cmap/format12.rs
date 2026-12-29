@@ -24,6 +24,24 @@ impl FromData for SequentialMapGroup {
     }
 }
 
+/// The last Unicode code point.
+const MAX_CODE_POINT: u32 = 0x10FFFF;
+
+/// Iterates over the code points of groups.
+///
+/// Group ranges are raw `u32`s, so twelve bytes can claim four billion code points and groups can
+/// overlap. Values that are not code points are skipped, and there cannot be more results than
+/// code points. ~keep
+pub(super) fn group_codepoints(
+    groups: LazyArray32<'_, SequentialMapGroup>,
+) -> impl Iterator<Item = u32> + '_ {
+    groups
+        .into_iter()
+        // A range with start > end is empty.
+        .flat_map(|group| group.start_char_code..=group.end_char_code.min(MAX_CODE_POINT))
+        .take(MAX_CODE_POINT as usize + 1)
+}
+
 /// A [format 12](https://docs.microsoft.com/en-us/typography/opentype/spec/cmap#format-12-segmented-coverage)
 /// subtable.
 #[derive(Clone, Copy)]
@@ -66,13 +84,17 @@ impl<'a> Subtable12<'a> {
     }
 
     /// Iterate over each codepoint defined in this table.
+    ///
+    /// Unlike [`codepoints`](Self::codepoints), allows an early exit.
+    ///
+    /// Values above 0x10FFFF are skipped and at most 0x110000 values are returned.
     pub fn codepoints_iter(self) -> impl Iterator<Item = u32> + 'a {
-        self.groups
-            .into_iter()
-            .flat_map(|group| group.start_char_code..=group.end_char_code)
+        group_codepoints(self.groups)
     }
 
     /// Calls `f` for each codepoint defined in this table.
+    ///
+    /// Use [`codepoints_iter`](Self::codepoints_iter) if you need an early exit.
     pub fn codepoints(&self, f: impl FnMut(u32)) {
         self.codepoints_iter().for_each(f)
     }

@@ -139,6 +139,11 @@ impl<'a> Subtable<'a> {
     /// `None` because this method finds all codepoints which were _defined_ in
     /// this subtable. The subtable may still map them to glyph ID `0`.
     ///
+    /// The number of calls is limited to the number of code points the format can express, so a
+    /// small malformed table cannot cause billions of them. If you need to stop early, use
+    /// [`Subtable4::codepoints_iter`] and [`Subtable12::codepoints_iter`], which cover the
+    /// formats that almost all fonts use.
+    ///
     /// Returns without doing anything:
     /// - when format is `MixedCoverage`, since it's not supported.
     /// - when format is `UnicodeVariationSequences`, since it's not supported.
